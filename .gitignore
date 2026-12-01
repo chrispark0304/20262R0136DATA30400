@@ -1,0 +1,13 @@
+# course PDFs and provided data (not ours to redistribute; too large)
+*.pdf
+data/
+# generated artifacts
+outputs/
+checkpoints/
+*.npy
+*.pt
+*.faiss
+__pycache__/
+.ipynb_checkpoints/
+.DS_Store
+.env
