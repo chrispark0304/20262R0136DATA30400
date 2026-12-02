@@ -1,9 +1,9 @@
+# Versions from the experiment environment: SageMaker ml.g6.2xlarge (NVIDIA L4), conda_pytorch kernel, Python 3.10
 bm25s==0.3.16
 numpy==1.26.4
 sentence-transformers==5.7.0
-transformers==4.57.3
-huggingface-hub==0.36.2
+transformers==4.57.6
+huggingface-hub<1.0
 datasets==5.0.1
-accelerate==1.16.0
-# torch: use the preinstalled one (SageMaker conda_pytorch kernel)
-torch
+accelerate==1.15.0
+torch==2.12.1

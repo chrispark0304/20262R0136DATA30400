@@ -4,7 +4,7 @@ Given five reviews of one product, return the top-10 product IDs from a 50,000-p
 
 ## Setup
 
-Python 3.10+.
+Python 3.10+ (tested on SageMaker conda_pytorch, Python 3.10, NVIDIA L4).
 
 ```bash
 pip install -r requirements.txt
