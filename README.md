@@ -35,7 +35,7 @@ For Kaggle, upload the file as `2025320061_final.csv`.
 |---|---|
 | `src/data.py` | Data loading, text building, dev split, Recall@10, submission writer |
 | `src/bm25.py` | BM25 baseline (query = 5 concatenated reviews, document = title + store + features + description) |
-| `src/dense.py` | Dense bi-encoder: zero-shot, or fine-tuned with in-batch-negative list-wise loss (`--train`) |
+| `src/dense.py` | Dense bi-encoder: zero-shot, or fine-tuned with in-batch-negative list-wise loss (`--train`). `--split-reviews` encodes each review separately and averages the 5 vectors |
 
 Dense experiments (GPU):
 
