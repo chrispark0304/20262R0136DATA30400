@@ -151,6 +151,8 @@ def fine_tune_split(model, train, item_by_id, query_prefix, doc_prefix, args, ag
     scheduler = get_linear_schedule_with_warmup(optimizer, int(0.1 * total_steps), total_steps)
     use_cuda = torch.cuda.is_available()
     model.train()
+    # 160 reviews + 32 items per step with gradients do not fit in 24GB without it
+    model[0].auto_model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
     step = 0
     for _ in range(args.epochs):
         for batch in loader:
