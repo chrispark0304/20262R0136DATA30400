@@ -11,3 +11,5 @@ __pycache__/
 .ipynb_checkpoints/
 .DS_Store
 .env
+# account / credential files
+AWS_SageMaker_Account.xlsx
