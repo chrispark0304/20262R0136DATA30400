@@ -3,14 +3,18 @@
 Query modes:
     concat (default)   : the 5 reviews are joined into one text (long queries get truncated at --max-len)
     --split-reviews    : each review is encoded on its own, the query vector is the mean of the 5 review vectors
+    --split-reviews --aggregator attention
+                       : a Transformer encoder layer lets the 5 review vectors attend to each other before the mean
 
 Usage:
     python3 src/dense.py --model e5 --train
     python3 src/dense.py --model e5 --train --split-reviews
+    python3 src/dense.py --model e5 --train --split-reviews --aggregator attention
 """
 import argparse
 
 import torch
+import torch.nn as nn
 import torch.nn.functional as F
 from datasets import Dataset
 from sentence_transformers import (SentenceTransformer, SentenceTransformerTrainer,
@@ -34,27 +38,57 @@ REVIEWS_PER_QUERY = 5
 SCALE = 20.0  # same similarity scale as sentence-transformers' MultipleNegativesRankingLoss
 
 
+class ReviewAttention(nn.Module):
+    """Self-attention over the 5 review vectors of one query, then mean.
+
+    No position embeddings: review order carries no meaning, so the output does not depend on it.
+    Pre-norm residual layer whose output projections start at zero, so at initialization it is the identity
+    and the query vector equals the plain mean (inputs have norm 1, so random outputs would swamp them).
+    """
+
+    def __init__(self, dim, heads=8):
+        super().__init__()
+        self.layer = nn.TransformerEncoderLayer(d_model=dim, nhead=heads, dim_feedforward=4 * dim, dropout=0.1,
+                                                batch_first=True, norm_first=True)
+        for projection in (self.layer.self_attn.out_proj, self.layer.linear2):
+            nn.init.zeros_(projection.weight)
+            nn.init.zeros_(projection.bias)
+        # unit-norm inputs have entries ~1/sqrt(dim); rescale to the ~1 scale the layer's updates live on
+        # (the caller re-normalizes the output, so this factor does not change the final vector's scale)
+        self.input_scale = dim ** 0.5
+
+    def forward(self, review_embeddings):  # (queries, 5, dim) -> (queries, dim)
+        return self.layer(review_embeddings * self.input_scale).mean(dim=1)
+
+
+def aggregate(review_embeddings, aggregator):
+    """(queries * 5, dim) normalized review vectors -> (queries, dim) normalized query vectors."""
+    grouped = review_embeddings.view(-1, REVIEWS_PER_QUERY, review_embeddings.shape[-1])
+    pooled = grouped.mean(dim=1) if aggregator is None else aggregator(grouped)
+    return F.normalize(pooled, dim=-1)
+
+
 def encode(model, texts, batch_size, max_len):
     model.max_seq_length = max_len
     return model.encode(texts, batch_size=batch_size, convert_to_tensor=True, normalize_embeddings=True,
                         show_progress_bar=True)
 
 
-def encode_queries(model, queries, query_prefix, args):
+def encode_queries(model, queries, query_prefix, args, aggregator=None):
     if not args.split_reviews:
         return encode(model, [query_prefix + query_text(q) for q in queries], args.batch_size, args.max_len)
     review_texts = [query_prefix + r["text"] for q in queries for r in q["reviews"]]
     review_embeddings = encode(model, review_texts, args.batch_size, args.review_max_len)
-    query_embeddings = review_embeddings.view(len(queries), REVIEWS_PER_QUERY, -1).mean(dim=1)
-    return F.normalize(query_embeddings, dim=-1)
+    with torch.no_grad():
+        return aggregate(review_embeddings.float(), aggregator)
 
 
 def encode_items(model, catalog, doc_prefix, args):
     return encode(model, [doc_prefix + item_text(item) for item in catalog], args.batch_size, args.max_len)
 
 
-def dense_search(model, item_ids, item_embeddings, queries, query_prefix, args, k=CANDIDATES):
-    query_embeddings = encode_queries(model, queries, query_prefix, args)
+def dense_search(model, item_ids, item_embeddings, queries, query_prefix, args, aggregator=None, k=CANDIDATES):
+    query_embeddings = encode_queries(model, queries, query_prefix, args, aggregator)
     ranked_indices = []
     for start in range(0, len(query_embeddings), 1024):  # chunked so the score matrix fits in memory
         scores = query_embeddings[start:start + 1024] @ item_embeddings.T
@@ -62,9 +96,9 @@ def dense_search(model, item_ids, item_embeddings, queries, query_prefix, args, 
     return [[item_ids[j] for j in row] for row in ranked_indices]
 
 
-def evaluate(model, catalog, item_ids, dev, query_prefix, doc_prefix, args, label):
+def evaluate(model, catalog, item_ids, dev, query_prefix, doc_prefix, args, label, aggregator=None):
     item_embeddings = encode_items(model, catalog, doc_prefix, args)
-    dev_predictions = dense_search(model, item_ids, item_embeddings, dev, query_prefix, args)
+    dev_predictions = dense_search(model, item_ids, item_embeddings, dev, query_prefix, args, aggregator)
     print(f"[{label}] dev Recall@{TOP_K}: {recall_at_k(dev_predictions, dev):.4f}  "
           f"Recall@{CANDIDATES}: {recall_at_k(dev_predictions, dev, k=CANDIDATES):.4f}", flush=True)
     return item_embeddings
@@ -102,13 +136,18 @@ def embed_with_grad(model, texts, max_len):
     return F.normalize(model(features)["sentence_embedding"].float(), dim=-1)
 
 
-def fine_tune_split(model, train, item_by_id, query_prefix, doc_prefix, args):
-    """Split mode: query vector = mean of 5 review vectors, same loss/optimizer settings as fine_tune()."""
+def fine_tune_split(model, train, item_by_id, query_prefix, doc_prefix, args, aggregator=None):
+    """Split mode: query vector = aggregate of 5 review vectors, same loss/optimizer settings as fine_tune()."""
     # train_gold items are all distinct, so a batch never holds the same positive twice
     loader = DataLoader(train, batch_size=args.batch_size, shuffle=True, collate_fn=list,
                         generator=torch.Generator().manual_seed(SEED))
     total_steps = len(loader) * args.epochs
-    optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=0.0)
+    parameter_groups = [{"params": model.parameters(), "lr": args.lr}]
+    if aggregator is not None:
+        # new randomly initialized layer: larger learning rate than the pretrained encoder
+        parameter_groups.append({"params": aggregator.parameters(), "lr": args.aggregator_lr})
+        aggregator.train()
+    optimizer = torch.optim.AdamW(parameter_groups, weight_decay=0.0)
     scheduler = get_linear_schedule_with_warmup(optimizer, int(0.1 * total_steps), total_steps)
     use_cuda = torch.cuda.is_available()
     model.train()
@@ -120,7 +159,7 @@ def fine_tune_split(model, train, item_by_id, query_prefix, doc_prefix, args):
             with torch.autocast("cuda", dtype=torch.bfloat16, enabled=use_cuda):
                 review_embeddings = embed_with_grad(model, review_texts, args.review_max_len)
                 item_embeddings = embed_with_grad(model, positive_texts, args.max_len)
-            query_embeddings = F.normalize(review_embeddings.view(len(batch), REVIEWS_PER_QUERY, -1).mean(dim=1), dim=-1)
+            query_embeddings = aggregate(review_embeddings, aggregator)
             scores = SCALE * query_embeddings @ item_embeddings.T
             loss = F.cross_entropy(scores, torch.arange(len(batch), device=scores.device))
             loss.backward()
@@ -131,6 +170,8 @@ def fine_tune_split(model, train, item_by_id, query_prefix, doc_prefix, args):
             if step % 50 == 0 or step == total_steps:
                 print(f"step {step}/{total_steps} loss {loss.item():.4f}", flush=True)
     model.eval()
+    if aggregator is not None:
+        aggregator.eval()
 
 
 def main():
@@ -138,13 +179,18 @@ def main():
     parser.add_argument("--model", choices=MODELS, required=True)
     parser.add_argument("--train", action="store_true", help="fine-tune after zero-shot evaluation")
     parser.add_argument("--split-reviews", action="store_true", help="encode each review separately and average")
+    parser.add_argument("--aggregator", choices=["mean", "attention"], default="mean",
+                        help="how to combine the 5 review vectors (split mode)")
     parser.add_argument("--epochs", type=int, default=1)
     parser.add_argument("--batch-size", type=int, default=32)
     parser.add_argument("--lr", type=float, default=2e-5)
+    parser.add_argument("--aggregator-lr", type=float, default=1e-4)
     parser.add_argument("--max-len", type=int, default=512, help="max tokens for items (and concat queries)")
     parser.add_argument("--review-max-len", type=int, default=256, help="max tokens per review (split mode)")
     parser.add_argument("--smoke", action="store_true", help="tiny subset to check the code runs (CPU/Mac)")
     args = parser.parse_args()
+    use_attention = args.aggregator == "attention"
+    assert not use_attention or (args.split_reviews and args.train), "attention needs --split-reviews and --train"
 
     set_seed()
     model_name, query_prefix, doc_prefix = MODELS[args.model]
@@ -158,21 +204,26 @@ def main():
     item_ids = [item["item_id"] for item in catalog]
     item_by_id = {item["item_id"]: item for item in catalog}
 
-    name = args.model + ("_split" if args.split_reviews else "")
+    name = args.model + ("_split" if args.split_reviews else "") + ("_attn" if use_attention else "")
     model = SentenceTransformer(model_name)
-    item_embeddings = evaluate(model, catalog, item_ids, dev, query_prefix, doc_prefix, args, f"{name} zero-shot")
+    aggregator = ReviewAttention(model.get_sentence_embedding_dimension()).to(model.device) if use_attention else None
+    if not use_attention:  # an untrained attention layer has no meaningful zero-shot score
+        item_embeddings = evaluate(model, catalog, item_ids, dev, query_prefix, doc_prefix, args, f"{name} zero-shot")
 
     if args.train:
         name += "_ft"
+        checkpoint_dir = ROOT / "checkpoints" / f"dense_{name}"
         if args.split_reviews:
-            fine_tune_split(model, train, item_by_id, query_prefix, doc_prefix, args)
+            fine_tune_split(model, train, item_by_id, query_prefix, doc_prefix, args, aggregator)
         else:
-            fine_tune(model, train, item_by_id, query_prefix, doc_prefix, args, ROOT / "checkpoints" / f"dense_{name}")
-        model.save(str(ROOT / "checkpoints" / f"dense_{name}"))
-        item_embeddings = evaluate(model, catalog, item_ids, dev, query_prefix, doc_prefix, args, name)
+            fine_tune(model, train, item_by_id, query_prefix, doc_prefix, args, checkpoint_dir)
+        model.save(str(checkpoint_dir))
+        if aggregator is not None:
+            torch.save(aggregator.state_dict(), checkpoint_dir / "aggregator.pt")
+        item_embeddings = evaluate(model, catalog, item_ids, dev, query_prefix, doc_prefix, args, name, aggregator)
 
     if not args.smoke:
-        test_predictions = dense_search(model, item_ids, item_embeddings, test, query_prefix, args)
+        test_predictions = dense_search(model, item_ids, item_embeddings, test, query_prefix, args, aggregator)
         write_submission(test, test_predictions, item_ids, OUT_DIR / f"dense_{name}.csv")
 
 
