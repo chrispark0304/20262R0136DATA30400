@@ -8,7 +8,7 @@ list-wise softmax loss with in-batch negatives (scale 20), warmup 10%.
 - **Structure:** bag-of-words lexical scoring (bm25s, k1 1.5, b 0.75, English stopwords).
   Query = 5 reviews concatenated; document = title + store + features + description.
 - **Why:** course baseline; exact word overlap (model names, brands).
-- **Result:** R@10 0.3325, R@100 0.6935. Misses are vocabulary mismatch, near-duplicate products, thin metadata.
+- **Result:** R@10 0.3325, R@100 0.6935. Kaggle 0.36367. Misses are vocabulary mismatch, near-duplicate products, thin metadata.
 - **Code:** `src/bm25.py`
 
 ## 2. Dense bi-encoder, concat query
@@ -18,6 +18,12 @@ list-wise softmax loss with in-batch negatives (scale 20), warmup 10%.
 - **Result (zero-shot -> fine-tuned, R@10 / R@100):**
   minilm 0.2695/0.5960 -> 0.4380/0.8190; bert 0.0195/0.0910 -> 0.4680/0.8540;
   contriever 0.3910/0.7465 -> 0.5860/0.9075; **e5-base-v2 0.5080/0.8405 -> 0.6300/0.9255**
+- **Kaggle:** e5 fine-tuned 0.64407 (dev 0.6300 -> dev is a reliable proxy)
+- **Truncation check (e5 fine-tuned, dev R@10 by query length in tokens, `src/truncation_check.py`):**
+  0-256 0.620 (539 q), 257-512 0.640 (833), 513-768 0.655 (310, cut), 769-1024 0.587 (150, cut),
+  >1024 0.613 (168, cut). Recall rises with length up to 768, then drops once a third or more is cut.
+  Small bins (std. error ~0.04), so the drop is not conclusive; even if the >768 bins reached 0.655 the overall
+  gain would be < 1 point. Truncation fixes deprioritized in favour of reranking.
 - **Code:** `src/dense.py --model e5 --train`
 
 ## 3. Dense bi-encoder, split reviews + mean

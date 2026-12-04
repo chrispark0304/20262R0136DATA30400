@@ -47,7 +47,8 @@ for m in minilm contriever e5 bert; do python3 src/dense.py --model $m --train 2
 
 | Method | Dev Recall@10 | Kaggle Recall@10 |
 |---|---|---|
-| BM25 | 0.3325 | – |
+| BM25 | 0.3325 | 0.36367 |
+| Dense e5-base-v2, fine-tuned (concat query) | 0.6300 | 0.64407 |
 
 ## LLM usage
 
