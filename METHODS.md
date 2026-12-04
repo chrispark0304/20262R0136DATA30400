@@ -52,12 +52,36 @@ list-wise softmax loss with in-batch negatives (scale 20), warmup 10%.
   - parallel: both score the whole catalog, then fused by reciprocal rank fusion (RRF, k 60) or by a weighted sum
     of per-query z-normalized scores (BM25 weight alpha 0..1).
 - **Why:** BM25 and dense fail on different queries; serial caps recall at BM25's, parallel does not.
-- **Result:** pending. Also measures the union of both top-100 lists (ceiling for a parallel pool).
-- **Code:** `src/candidates.py` (also saves top-1000 per method for train/dev/test for reranking)
+- **Result (dev, R@10 / R@100):** dense alone 0.6305/0.9250; BM25 alone 0.3330/0.6935.
+  serial BM25 top-100 -> dense 0.5435/0.6935, top-1000 -> dense 0.6195/0.8865 (capped by BM25's recall).
+  parallel RRF 0.5505/0.9040 (equal weight lets the much weaker BM25 pull good items down).
+  **parallel z-score alpha 0.1: 0.6415/0.9330** (best; 0.2 0.6380/0.9300, then falls steadily to BM25 at 1.0).
+  Union of both top-100: 0.9420 (BM25-only hits 1.7%, dense-only 24.9%).
+  -> BM25 helps only as a small correction to the dense score; serial use hurts. alpha picked on dev (optimistic).
+- **Code:** `src/candidates.py` (saves BM25 / dense / fused alpha 0.1 top-1000 for train/dev/test for reranking)
 
 ## 6. Late-interaction reranker (ColBERT-style MaxSim) — planned
 - **Structure:** token-level vectors (projected to 128 dims); score = sum over review tokens of the max similarity to
   any item token. Reviews and item encoded separately, so no 512-token cut on the query.
-  Reranks first-stage top-100. Init from e5 fine-tuned vs colbert-ir/colbertv2.0 (model card to be checked).
+  Reranks first-stage top-100. Init from e5 fine-tuned vs colbert-ir/colbertv2.0 (card: trained on MS MARCO
+  passage ranking; paper: distilled from ms-marco-MiniLM-L6 cross-encoder; no Amazon data mentioned).
 - **Why:** 29.6% of gold items sit at ranks 11-100 of e5; a cross-encoder would need reviews + item in 512 tokens.
 - **Result:** not started.
+
+## 7. Cross-encoder reranker
+- **Structure:** (query, item) pair read jointly by one Transformer -> relevance logit; reranks first-stage top-100.
+  Two query forms: concat (5 reviews joined; the pair is cut to 512 tokens, longer side first) and per-review
+  (each review paired with the item, 5 logits combined by mean / max / logsumexp; nothing cut from the query side).
+  Models: cross-encoder/ms-marco-MiniLM-L6-v2 / L12-v2 (MS MARCO only, no Amazon data on the cards).
+- **Why:** full token-level attention between reviews and item text; the standard reranker from the course.
+- **Planned fine-tuning (learning-to-rank comparison):** 1 gold + hard negatives from the first-stage train
+  candidates; pointwise (BinaryCrossEntropy) vs pairwise (RankNet) vs listwise (ListNet / LambdaLoss) losses.
+- **Result:** zero-shot pending.
+- **Code:** `src/rerank.py`
+
+## 8. Feature-based learning-to-rank (LambdaMART) — planned
+- **Structure:** gradient-boosted trees (LightGBM lambdarank) over per-candidate features: BM25 / dense / reranker
+  scores and ranks, item text length, empty description, ...
+- **Why:** combine all stages with weights learned for Recall, instead of hand-tuned fusion.
+- **Caveat:** first-stage models were fine-tuned on the train queries, so train-query features are over-confident;
+  fit on dev with cross-validation instead.

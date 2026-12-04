@@ -6,8 +6,8 @@ Dev comparison (2,000 held-out train queries):
     union    : gold inside BM25 top-100 or dense top-100 (ceiling for a parallel 200-item pool)
     parallel : both score the whole catalog, then fused by RRF or by a weighted sum of per-query z-scores
                (alpha = BM25 weight; alpha 0 / 1 must reproduce dense / BM25 alone)
-Then saves BM25 and dense top-1000 (catalog indices + scores) per split to outputs/candidates/{split}.npz
-for later reranking (train candidates = hard negatives).
+Then saves BM25, dense and fused (z-score, --alpha) top-1000 (catalog indices + scores) per split to
+outputs/candidates/{split}.npz for later reranking (train candidates = hard negatives).
 
 Usage (after `python3 src/dense.py --model e5 --train`):
     python3 src/candidates.py --model e5
@@ -26,8 +26,10 @@ POOL = 1000  # candidates kept per method
 RRF_K = 60  # standard constant from Cormack et al. (2009)
 
 
-def bm25_tokens(queries, as_ids=True):
-    return bm25s.tokenize([query_text(q) for q in queries], stopwords="en", return_ids=as_ids, show_progress=False)
+def bm25_full_scores(retriever, queries):
+    """(queries, catalog) BM25 scores; ~2 ms per query."""
+    tokens = bm25s.tokenize([query_text(q) for q in queries], stopwords="en", return_ids=False, show_progress=False)
+    return torch.from_numpy(np.stack([retriever.get_scores(t) for t in tokens])).float()
 
 
 def recall(ranked, gold, k):
@@ -71,13 +73,18 @@ def compare_on_dev(bm25_dev, dense_dev, gold):
         report(f"parallel: z-score alpha={alpha}", alpha * bm25_z + (1 - alpha) * dense_z, gold)
 
 
-def dense_top(query_embeddings, item_embeddings):
-    indices, scores = [], []
-    for start in range(0, len(query_embeddings), 1024):  # chunked so the score matrix fits in memory
-        top = torch.topk(query_embeddings[start:start + 1024] @ item_embeddings.T, k=POOL, dim=1)
-        indices.append(top.indices.cpu())
-        scores.append(top.values.float().cpu())
-    return torch.cat(indices).numpy().astype(np.int32), torch.cat(scores).numpy()
+def split_candidates(retriever, queries, query_embeddings, item_embeddings, alpha):
+    """Top-POOL catalog indices + scores of BM25, dense and their z-score fusion, for every query."""
+    parts = {}
+    for start in range(0, len(queries), 1024):  # chunked so the (queries x catalog) matrices fit in memory
+        bm25 = bm25_full_scores(retriever, queries[start:start + 1024]).to(item_embeddings.device)
+        dense = (query_embeddings[start:start + 1024] @ item_embeddings.T).float()
+        fused = alpha * zscore(bm25) + (1 - alpha) * zscore(dense)
+        for name, scores in (("bm25", bm25), ("dense", dense), ("fused", fused)):
+            top = torch.topk(scores, k=POOL, dim=1)
+            parts.setdefault(f"{name}_idx", []).append(top.indices.int().cpu())
+            parts.setdefault(f"{name}_scores", []).append(top.values.cpu())
+    return {key: torch.cat(chunks).numpy() for key, chunks in parts.items()}
 
 
 def main():
@@ -85,6 +92,7 @@ def main():
     parser.add_argument("--model", choices=MODELS, default="e5")
     parser.add_argument("--batch-size", type=int, default=64)
     parser.add_argument("--max-len", type=int, default=512)
+    parser.add_argument("--alpha", type=float, default=0.1, help="BM25 weight of the saved fusion (best on dev)")
     parser.set_defaults(split_reviews=False)  # concat queries, read by dense.encode_queries
     args = parser.parse_args()
 
@@ -102,7 +110,7 @@ def main():
     item_embeddings = encode_items(model, catalog, doc_prefix, args)
 
     # dev: full (queries x catalog) score matrices so every combination can be compared
-    bm25_dev = torch.from_numpy(np.stack([retriever.get_scores(t) for t in bm25_tokens(dev, as_ids=False)])).float()
+    bm25_dev = bm25_full_scores(retriever, dev)
     dense_dev = (encode_queries(model, dev, query_prefix, args) @ item_embeddings.T).float()
     gold = torch.tensor([item_index[q["item_id"]] for q in dev], device=device)
     compare_on_dev(bm25_dev.to(device), dense_dev.to(device), gold)
@@ -110,12 +118,14 @@ def main():
     out_dir = OUT_DIR / "candidates"
     out_dir.mkdir(parents=True, exist_ok=True)
     for split, queries in (("train", train), ("dev", dev), ("test", test)):
-        bm25_idx, bm25_scores = retriever.retrieve(bm25_tokens(queries), k=POOL, n_threads=-1, show_progress=False)
-        dense_idx, dense_scores = dense_top(encode_queries(model, queries, query_prefix, args), item_embeddings)
-        np.savez(out_dir / f"{split}.npz", query_ids=np.array([q["query_id"] for q in queries]),
-                 bm25_idx=bm25_idx.astype(np.int32), bm25_scores=bm25_scores.astype(np.float32),
-                 dense_idx=dense_idx, dense_scores=dense_scores)
+        query_embeddings = encode_queries(model, queries, query_prefix, args)
+        candidates = split_candidates(retriever, queries, query_embeddings, item_embeddings, args.alpha)
+        np.savez(out_dir / f"{split}.npz", query_ids=np.array([q["query_id"] for q in queries]), **candidates)
         print(f"saved {split}: {len(queries):,} queries -> {out_dir / f'{split}.npz'}", flush=True)
+        if split == "dev":  # must match the comparison above (bm25, dense, z-score alpha)
+            for name in ("bm25", "dense", "fused"):
+                print(f"  saved {name} R@10 {recall(torch.from_numpy(candidates[f'{name}_idx']), gold.cpu(), 10):.4f}",
+                      flush=True)
 
 
 if __name__ == "__main__":
