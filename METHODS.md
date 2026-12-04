@@ -36,7 +36,8 @@ list-wise softmax loss with in-batch negatives (scale 20), warmup 10%.
   sqrt(dim). Trained jointly with the encoder (aggregator lr 1e-4). Related: Deep Sets (Zaheer et al. 2017),
   Set Transformer (Lee et al. 2019).
 - **Why:** let reviews of the same product inform each other (vector-level interaction).
-- **Result:** running.
+- **Result (e5, fine-tuned):** 0.5510/0.9010. Above split + mean (0.5365/0.8945) but still well below concat
+  (0.6300/0.9255): vector-level interaction recovers only a small part of the gap.
 - **Code:** `src/dense.py --model e5 --train --split-reviews --aggregator attention`
 
 ## 5. First-stage combination of sparse and dense (serial vs parallel)
