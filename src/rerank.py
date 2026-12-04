@@ -1,31 +1,59 @@
-"""Second stage: rerank first-stage candidates (outputs/candidates/{split}.npz) with a cross-encoder, on dev.
+"""Second stage: rerank first-stage candidates (outputs/candidates/{split}.npz) with a cross-encoder.
 
-Query forms:
+Query forms (--query-form, used for training and evaluation):
     concat     : (5 reviews joined, item) -> 1 score; the tokenizer cuts the longer side so the pair fits max_length
     per-review : (review, item) for each of the 5 reviews -> 5 scores, combined by mean / max / logsumexp
                  (no review is cut away, at 5x the cost)
 
+Fine-tuning (--train): each train query gets its gold item + N random hard negatives from its first-stage
+top-depth, trained with a pointwise (bce), pairwise (ranknet) or listwise (lambda) learning-to-rank loss.
+Dev reports the cross-encoder alone and mixed with the first-stage score: (1-w)*z(first) + w*z(cross-encoder).
+
 Usage (after `python3 src/candidates.py`):
-    python3 src/rerank.py                          # zero-shot, fused (BM25 + dense) top-100
-    python3 src/rerank.py --smoke                  # 20 dev queries, gold + 19 random candidates (no candidates file)
+    python3 src/rerank.py                                        # zero-shot, concat
+    python3 src/rerank.py --train --loss lambda                  # fine-tune, saves checkpoints/rerank_<name>
+    python3 src/rerank.py --reranker checkpoints/rerank_<name> --test   # reuse a checkpoint, write test CSV
+    python3 src/rerank.py --smoke --train                        # tiny run on random candidates (no candidates file)
 """
 import argparse
 import random
+from pathlib import Path
 
 import numpy as np
 import torch
-from sentence_transformers import CrossEncoder
+from datasets import Dataset
+from sentence_transformers.cross_encoder import CrossEncoder, CrossEncoderTrainer, CrossEncoderTrainingArguments
+from sentence_transformers.cross_encoder.losses import BinaryCrossEntropyLoss, LambdaLoss, RankNetLoss
 
-from data import OUT_DIR, SEED, TOP_K, item_text, load_all, query_text, recall_at_k, set_seed, split_dev
+from data import (OUT_DIR, ROOT, SEED, TOP_K, item_text, load_all, query_text, recall_at_k, set_seed, split_dev,
+                  write_submission)
 
-RERANKERS = {"minilm6": "cross-encoder/ms-marco-MiniLM-L6-v2", "minilm12": "cross-encoder/ms-marco-MiniLM-L12-v2"}
-REVIEWS_PER_QUERY = 5
+RERANKERS = {
+    "minilm6": "cross-encoder/ms-marco-MiniLM-L6-v2",
+    "minilm12": "cross-encoder/ms-marco-MiniLM-L12-v2",
+    "electra": "cross-encoder/ms-marco-electra-base",
+    "e5": str(ROOT / "checkpoints" / "dense_e5_ft"),  # our fine-tuned bi-encoder + a new scoring head
+}
+LOSSES = {"bce": BinaryCrossEntropyLoss, "ranknet": RankNetLoss, "lambda": LambdaLoss}
+WEIGHTS = [w / 10 for w in range(11)]
 
 
 def load_candidates(split, queries, first_stage, depth):
     candidates = np.load(OUT_DIR / "candidates" / f"{split}.npz")
     assert candidates["query_ids"].tolist() == [q["query_id"] for q in queries], split
-    return candidates[f"{first_stage}_idx"][:, :depth]
+    return candidates[f"{first_stage}_idx"][:, :depth], torch.from_numpy(candidates[f"{first_stage}_scores"][:, :depth])
+
+
+def random_candidates(queries, item_index, depth):
+    """Smoke test only: gold (if known) + random items, first-stage scores all zero."""
+    rng = random.Random(SEED)
+    golds = [[item_index[q["item_id"]]] if "item_id" in q else [] for q in queries]
+    rows = np.array([rng.sample(range(len(item_index)), depth - len(gold)) + gold for gold in golds])
+    return rows, torch.zeros(rows.shape)
+
+
+def query_texts(query, query_form):
+    return [query_text(query)] if query_form == "concat" else [r["text"] for r in query["reviews"]]
 
 
 def predict(model, pairs, batch_size):
@@ -33,55 +61,119 @@ def predict(model, pairs, batch_size):
     return model.predict(pairs, batch_size=batch_size, activation_fn=torch.nn.Identity(), show_progress_bar=True)
 
 
-def rerank_scores(model, queries, candidate_rows, item_texts, batch_size):
+def rerank_scores(model, queries, candidate_rows, item_texts, query_form, batch_size):
     """-> {method: (queries, depth) scores}"""
-    queries_count, depth = candidate_rows.shape
-    concat_pairs = [(query_text(q), item_texts[j]) for q, row in zip(queries, candidate_rows) for j in row]
-    review_pairs = [(r["text"], item_texts[j]) for q, row in zip(queries, candidate_rows) for j in row
-                    for r in q["reviews"]]
-    per_review = torch.from_numpy(predict(model, review_pairs, batch_size)).view(queries_count, depth,
-                                                                                 REVIEWS_PER_QUERY)
-    return {
-        "concat": torch.from_numpy(predict(model, concat_pairs, batch_size)).view(queries_count, depth),
-        "per-review mean": per_review.mean(dim=-1),
-        "per-review max": per_review.max(dim=-1).values,
-        "per-review logsumexp": per_review.logsumexp(dim=-1),
-    }
+    pairs = [(text, item_texts[j]) for q, row in zip(queries, candidate_rows) for j in row
+             for text in query_texts(q, query_form)]
+    scores = torch.from_numpy(predict(model, pairs, batch_size)).view(*candidate_rows.shape, -1)
+    if query_form == "concat":
+        return {"concat": scores[..., 0]}
+    return {"per-review mean": scores.mean(dim=-1), "per-review max": scores.max(dim=-1).values,
+            "per-review logsumexp": scores.logsumexp(dim=-1)}
+
+
+def zscore(scores):
+    return (scores - scores.mean(dim=1, keepdim=True)) / scores.std(dim=1, keepdim=True).clamp_min(1e-6)
+
+
+def ranked_ids(scores, candidate_rows, item_ids):
+    order = torch.argsort(scores, dim=1, descending=True).numpy()
+    return [[item_ids[row[j]] for j in ranks] for row, ranks in zip(candidate_rows, order)]
+
+
+def fine_tune(model, train, candidate_rows, item_index, item_texts, args, output_dir):
+    rng = random.Random(SEED)
+    rows = {"query": [], "docs": [], "labels": []}
+    for q, row in zip(train, candidate_rows):
+        gold = item_index[q["item_id"]]
+        listed = [gold] + rng.sample([j for j in row if j != gold], args.negatives)
+        rng.shuffle(listed)  # gold position carries no signal
+        docs, labels = [item_texts[j] for j in listed], [float(j == gold) for j in listed]
+        for text in query_texts(q, args.query_form):
+            rows["query"].append(text)
+            rows["docs"].append(docs)
+            rows["labels"].append(labels)
+    batch_size = args.train_batch
+    if args.loss == "bce":  # pointwise: the same (query, item) pairs, one label each, same pairs per step
+        rows = {"query": [text for text, docs in zip(rows["query"], rows["docs"]) for _ in docs],
+                "doc": [doc for docs in rows["docs"] for doc in docs],
+                "label": [label for labels in rows["labels"] for label in labels]}
+        batch_size *= args.negatives + 1
+    training_args = CrossEncoderTrainingArguments(
+        output_dir=str(output_dir),
+        num_train_epochs=args.epochs,
+        per_device_train_batch_size=batch_size,
+        learning_rate=args.lr,
+        warmup_ratio=0.1,
+        fp16=torch.cuda.is_available(),
+        gradient_checkpointing=True,  # 256 pairs of up to 512 tokens per step with gradients
+        save_strategy="no",
+        logging_steps=50,
+        report_to="none",
+        seed=SEED,
+    )
+    CrossEncoderTrainer(model=model, args=training_args, train_dataset=Dataset.from_dict(rows),
+                        loss=LOSSES[args.loss](model)).train()
+    model.save_pretrained(str(output_dir))
+    print(f"saved {output_dir}", flush=True)
 
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("--reranker", choices=RERANKERS, default="minilm6")
+    parser.add_argument("--reranker", default="minilm6", help=f"{list(RERANKERS)} or a checkpoint path")
     parser.add_argument("--first-stage", choices=["fused", "dense", "bm25"], default="fused")
+    parser.add_argument("--query-form", choices=["concat", "per-review"], default="concat")
     parser.add_argument("--depth", type=int, default=100, help="candidates reranked per query")
-    parser.add_argument("--batch-size", type=int, default=128)
+    parser.add_argument("--batch-size", type=int, default=128, help="pairs per prediction batch")
     parser.add_argument("--max-len", type=int, default=512)
+    parser.add_argument("--train", action="store_true")
+    parser.add_argument("--loss", choices=LOSSES, default="bce")
+    parser.add_argument("--negatives", type=int, default=15, help="hard negatives per train query")
+    parser.add_argument("--train-batch", type=int, default=16, help="queries per training step")
+    parser.add_argument("--epochs", type=int, default=1)
+    parser.add_argument("--lr", type=float, default=2e-5)
+    parser.add_argument("--test", action="store_true", help="rerank test with the best dev setting, write a CSV")
     parser.add_argument("--smoke", action="store_true")
     args = parser.parse_args()
 
     set_seed()
-    catalog, train, _ = load_all()
-    _, dev = split_dev(train)
+    catalog, train_gold, test = load_all()
+    train, dev = split_dev(train_gold)
     item_ids = [item["item_id"] for item in catalog]
+    item_index = {item_id: j for j, item_id in enumerate(item_ids)}
     item_texts = [item_text(item) for item in catalog]
     if args.smoke:
-        dev, args.depth = dev[:20], 20
-        item_index = {item_id: j for j, item_id in enumerate(item_ids)}
-        rng = random.Random(SEED)
-        candidate_rows = np.array([rng.sample(range(len(catalog)), args.depth - 1) + [item_index[q["item_id"]]]
-                                   for q in dev])
+        train, dev, test, args.depth = train[:32], dev[:20], test[:8], 20
+        candidates = lambda split, queries: random_candidates(queries, item_index, args.depth)
     else:
-        candidate_rows = load_candidates("dev", dev, args.first_stage, args.depth)
+        candidates = lambda split, queries: load_candidates(split, queries, args.first_stage, args.depth)
 
-    first_stage = [[item_ids[j] for j in row] for row in candidate_rows]
+    model = CrossEncoder(RERANKERS.get(args.reranker, args.reranker), num_labels=1, max_length=args.max_len)
+    name = Path(RERANKERS.get(args.reranker, args.reranker)).name.removeprefix("rerank_")
+    if args.train:
+        name = f"{args.reranker}_{args.query_form}_{args.loss}" + ("_smoke" if args.smoke else "")
+        fine_tune(model, train, candidates("train", train)[0], item_index, item_texts, args,
+                  ROOT / "checkpoints" / f"rerank_{name}")
+
+    dev_rows, dev_first = candidates("dev", dev)
+    first_stage = [[item_ids[j] for j in row] for row in dev_rows]
     print(f"first stage ({args.first_stage}) R@{TOP_K} {recall_at_k(first_stage, dev):.4f}  "
           f"R@{args.depth} (ceiling) {recall_at_k(first_stage, dev, k=args.depth):.4f}", flush=True)
+    best = (-1.0, None, None)
+    for method, scores in rerank_scores(model, dev, dev_rows, item_texts, args.query_form, args.batch_size).items():
+        line = []
+        for w in WEIGHTS:  # w 0 = first stage alone, w 1 = cross-encoder alone
+            r10 = recall_at_k(ranked_ids((1 - w) * zscore(dev_first) + w * zscore(scores), dev_rows, item_ids), dev)
+            line.append(f"{w:.1f}:{r10:.4f}")
+            best = max(best, (r10, method, w), key=lambda b: b[0])
+        print(f"[{name}, {method}] R@{TOP_K} by cross-encoder weight  " + " ".join(line), flush=True)
+    print(f"best on dev: {best[1]}, weight {best[2]:.1f}, R@{TOP_K} {best[0]:.4f}", flush=True)
 
-    model = CrossEncoder(RERANKERS[args.reranker], max_length=args.max_len)
-    for method, scores in rerank_scores(model, dev, candidate_rows, item_texts, args.batch_size).items():
-        order = torch.argsort(scores, dim=1, descending=True).numpy()
-        reranked = [[item_ids[row[j]] for j in ranks] for row, ranks in zip(candidate_rows, order)]
-        print(f"[{args.reranker} zero-shot, {method}] R@{TOP_K} {recall_at_k(reranked, dev):.4f}", flush=True)
+    if args.test:
+        test_rows, test_first = candidates("test", test)
+        scores = rerank_scores(model, test, test_rows, item_texts, args.query_form, args.batch_size)[best[1]]
+        mixed = (1 - best[2]) * zscore(test_first) + best[2] * zscore(scores)
+        write_submission(test, ranked_ids(mixed, test_rows, item_ids), item_ids, OUT_DIR / f"rerank_{name}.csv")
 
 
 if __name__ == "__main__":
