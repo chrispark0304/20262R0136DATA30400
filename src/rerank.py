@@ -24,7 +24,7 @@ from pathlib import Path
 
 import numpy as np
 import torch
-from datasets import Dataset
+from datasets import Dataset, Features, LargeList, Value
 from sentence_transformers.cross_encoder import CrossEncoder, CrossEncoderTrainer, CrossEncoderTrainingArguments
 from sentence_transformers.cross_encoder.losses import BinaryCrossEntropyLoss, LambdaLoss, RankNetLoss
 
@@ -133,7 +133,11 @@ def fine_tune(model, train, candidate_rows, item_index, item_texts, args, output
         report_to="none",
         seed=SEED,
     )
-    CrossEncoderTrainer(model=model, args=training_args, train_dataset=Dataset.from_dict(rows),
+    # large_* types: 64-bit offsets, the item texts repeated for every pair pass 2 GB (string overflows at 2 epochs)
+    text, number = Value("large_string"), Value("float64")
+    types = {"query": text, "doc": text, "label": number, "docs": LargeList(text), "labels": LargeList(number)}
+    dataset = Dataset.from_dict(rows, features=Features({column: types[column] for column in rows}))
+    CrossEncoderTrainer(model=model, args=training_args, train_dataset=dataset,
                         loss=LOSSES[args.loss](model)).train()
     model.save_pretrained(str(output_dir))
     print(f"saved {output_dir}", flush=True)
