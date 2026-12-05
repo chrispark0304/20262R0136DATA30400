@@ -10,6 +10,8 @@ Dev simulation (dev gold items never have train reviews): half of dev ("seen") k
 the other 2 into the memory under its gold item; the other half ("unseen") keeps all 5 reviews and has no memory entry.
 Overall = 0.4 * seen + 0.6 * unseen (about 40% of test gold items are train items, METHODS 5).
 Test (only if a setting beats the first stage on dev): memory = all 20k train_gold queries -> outputs/knn_top10.csv.
+Also reports the reranker's ceiling R@100 when the k nearest train queries' items join the first-stage top-100
+("replace": same size, they take the last k slots; "add": up to 100 + k).
 
 Usage (after `python3 src/dense.py --model e5 --train`):
     python3 src/knn.py
@@ -30,6 +32,9 @@ SIMILARITIES = ("dense", "both")
 INSERTS = (1, 2, 3)
 MARGINS = (0.0, 0.5, 1.0)
 SEEN_SHARE = 0.4
+POOL_SIZE = 100  # candidates the reranker reads
+POOL_NEIGHBORS = (5, 10, 20)
+DEPTH = max(INSERTS + POOL_NEIGHBORS)  # nearest train queries kept per query
 
 
 def bm25_index(texts):
@@ -39,10 +44,10 @@ def bm25_index(texts):
 
 
 def fused_top(queries, query_embeddings, catalog_bm25, item_embeddings, alpha):
-    """(queries, 10) catalog indices of the first stage, same score as candidates.py."""
+    """(queries, 100) catalog indices of the first stage, same score as candidates.py."""
     bm25 = bm25_full_scores(catalog_bm25, queries).to(item_embeddings.device)
     fused = alpha * zscore(bm25) + (1 - alpha) * zscore((query_embeddings @ item_embeddings.T).float())
-    return torch.topk(fused, TOP_K, dim=1).indices
+    return torch.topk(fused, POOL_SIZE, dim=1).indices
 
 
 def nearest(queries, query_embeddings, memory, alpha):
@@ -52,8 +57,8 @@ def nearest(queries, query_embeddings, memory, alpha):
     bm25 = zscore(bm25_full_scores(memory_bm25, queries).to(dense.device))
     result = {}
     for similarity, scores in (("dense", dense), ("both", alpha * bm25 + (1 - alpha) * dense)):
-        top = torch.topk(scores, max(INSERTS) + 1, dim=1)
-        result[similarity] = (memory_items[top.indices[:, :max(INSERTS)]], top.values[:, 0],
+        top = torch.topk(scores, DEPTH + 1, dim=1)
+        result[similarity] = (memory_items[top.indices[:, :DEPTH]], top.values[:, 0],
                               top.values[:, 0] - top.values[:, 1])
     return result
 
@@ -127,8 +132,9 @@ def main():
     neighbors = nearest(queries, query_embeddings, memory, args.alpha)
     gold = torch.tensor([item_index[q["item_id"]] for q in dev])
 
-    def report(label, ranked):
-        hit = (ranked == gold[:, None]).any(dim=1).float()
+    def report(label, ranked):  # ranked: rows of catalog indices (top-10 or a candidate pool)
+        rows = ranked.tolist() if torch.is_tensor(ranked) else ranked
+        hit = torch.tensor([g in row for g, row in zip(gold.tolist(), rows)]).float()
         seen_r10, unseen_r10 = hit[seen].mean().item(), hit[~seen].mean().item()
         overall = SEEN_SHARE * seen_r10 + (1 - SEEN_SHARE) * unseen_r10
         print(f"{label:<34} seen {seen_r10:.4f}  unseen {unseen_r10:.4f}  overall {overall:.4f}", flush=True)
@@ -141,7 +147,7 @@ def main():
         print(f"neighbors ({similarity}): gold at rank 1 {(items[seen, 0] == gold[seen]).float().mean():.4f}  "
               f"1st z seen {top_z[seen].mean():.2f} / unseen {top_z[~seen].mean():.2f}  "
               f"gap 1st-2nd seen {gap[seen].mean():.2f} / unseen {gap[~seen].mean():.2f}", flush=True)
-    best = (report("no kNN (first stage)", first_top), None, 0, 0.0)
+    best = (report("no kNN (first stage)", first_top[:, :TOP_K]), None, 0, 0.0)
     for similarity in SIMILARITIES:
         items, _, gap = (tensor.cpu() for tensor in neighbors[similarity])
         for m in INSERTS:
@@ -151,6 +157,16 @@ def main():
                 best = max(best, (overall, similarity, m, margin), key=lambda b: b[0])
     print(f"best on dev simulation: {best[1]}, m {best[2]}, margin {best[3]}, overall R@{TOP_K} {best[0]:.4f}",
           flush=True)
+
+    # candidate pool for the reranker: does adding the nearest train queries' items raise its ceiling?
+    report(f"pool: first stage top-{POOL_SIZE}", first_top)
+    for similarity in SIMILARITIES:
+        items = neighbors[similarity][0].cpu().tolist()
+        for k in POOL_NEIGHBORS:
+            for keep, label in ((POOL_SIZE - k, "replace"), (POOL_SIZE, "add")):  # same size / k more
+                pools = [list(dict.fromkeys(first[:keep] + near[:k] + first))[:keep + k]
+                         for first, near in zip(first_top.tolist(), items)]
+                report(f"pool: {label} {similarity} top-{k}", pools)
     if best[1] is None:
         return
 

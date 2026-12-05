@@ -64,17 +64,37 @@ list-wise softmax loss with in-batch negatives (scale 20), warmup 10%.
   "test items are disjoint from train items" hypothesis is rejected. Train items make up 40% of the catalog, so
   test items look sampled from the whole catalog. Dev cannot show this: each item appears once in train_gold, so
   a dev gold item is never one of the other train items.
+- **Code:** `src/candidates.py` (saves BM25 / dense / fused alpha 0.1 top-1000 for train/dev/test for reranking)
 
-## 9. Train reviews as item-side evidence — idea
-- **Structure:** for the 20k catalog items that appear in train_gold, add what their train reviews say to the item
-  representation: e.g. item vector + mean of its train review vectors, or match the test query against train
-  queries (query-to-query similarity) and vote for their items. Uses only the provided training data.
+## 9. Train queries as a kNN memory (train reviews as item-side evidence)
+- **Structure:** memory = train queries (5 reviews + gold item). knn = per-query z-score of the similarity between the
+  query and every memory entry (dense: e5 fine-tuned concat vectors; both: 0.1 BM25 over train query texts + 0.9
+  dense). The nearest entries vote for their items. (Item vector + beta * its train review vectors is the same score
+  up to normalization: q.(item + beta*train_query) = q.item + beta*(q.train_query).) Uses only train_gold, like any
+  kNN classifier; no test labels.
 - **Why:** about 45% of correct test hits are train items (see 5), and reviews of the same product share wording
   that product metadata lacks.
-- **Evaluation problem:** dev never has this case. Simulate it by splitting a dev query's 5 reviews: some as the
-  item's "train reviews", the rest as the query.
-- **Result:** not started.
-- **Code:** `src/candidates.py` (saves BM25 / dense / fused alpha 0.1 top-1000 for train/dev/test for reranking)
+- **Dev simulation:** dev gold items never have train reviews, so half of dev ("seen", 1,000) keeps 3 reviews as the
+  query and puts the other 2 into the memory under its gold item; the other half ("unseen") keeps 5 reviews and has
+  no entry. Memory 19,000 entries. Overall = 0.4 seen + 0.6 unseen (test share of train items). The 3/2 split is
+  harder than test (5/5), so the simulation gives direction, not size.
+- **Neighbour quality (dense):** the gold item's entry is the 1st neighbour for 19.6% of seen queries, in the top-10
+  for 49.9% (BM25 alone 4.7% / 17.1%). But the 1st neighbour's z is ~6 for every query (seen 6.11, unseen 5.96;
+  the max of 19k z-scores) and the 1st-2nd gap barely differs (0.34 vs 0.26): this similarity cannot tell whether
+  the query's item is in the memory at all.
+- **Result 1, score bonus** first stage + gamma * max(0, knn - tau) on the memory items (dev R@10, first stage: seen
+  0.5620, unseen 0.6430, overall 0.6106): seen up to 0.6770 (+11.5) but unseen falls to 0.392 even at the mildest
+  setting (gamma 0.25, tau 1); best overall 0.5808 (gamma 0.25, tau 3). Every query gets bonuses for many train items
+  and the top-10 score gaps are small, so wrong train items flood the top-10. Rejected.
+- **Result 2, insertion** top-10 = first-stage top (10 - m) + the m nearest entries' items, only when the 1st-2nd gap
+  > margin (Recall@10 ignores order, so at most m slots are given up): best dense, m 2, margin 0.5: seen 0.5810
+  (+1.9), unseen 0.6410 (-0.2), overall 0.6170 (+0.6). Losses bounded as intended, gains small: only the 1st-3rd
+  neighbours are used, and when the 1st neighbour is right the first stage often already has the item.
+- **Bottleneck:** query-to-query similarity quality (e5 fine-tuned only for query-to-item), not the combination rule.
+  Next: reranker ceiling R@100 when neighbours join the top-100 candidate pool; then better query-to-query
+  similarity (review-level 5x5 matching, or an encoder trained on train reviews split 2/3 of the same item).
+- **Kaggle:** insertion (first stage only) pending.
+- **Code:** `src/knn.py`
 
 ## 6. Late-interaction reranker (ColBERT-style MaxSim) — planned
 - **Structure:** token-level vectors (projected to 128 dims); score = sum over review tokens of the max similarity to
@@ -102,6 +122,14 @@ list-wise softmax loss with in-batch negatives (scale 20), warmup 10%.
   - **fine-tuned BCE, per-review:** alone mean 0.5985 / max 0.5775 / logsumexp 0.6025; mixed best mean 0.6890
     (w 0.4), max 0.6885 (w 0.4), **logsumexp 0.6955 (w 0.5)**. Per-review beats concat by ~3 points mixed, ~5 alone
     (no 512-token cut). The three combiners are within dev noise (std. error ~0.01).
+  - fine-tuned RankNet (pairwise: gold vs each of the 15 negatives, same review), per-review: alone mean 0.6025 /
+    max 0.5840 / logsumexp 0.6130 (all above BCE), mixed best mean 0.6860 (w 0.5), max 0.6770 (w 0.4), logsumexp
+    0.6865 (w 0.5) (below BCE's 0.6955). Ranking-only loss reranks better alone; BCE's scores mix better with the
+    first stage. Differences are within dev noise.
+  - ensemble BCE + RankNet (equal-weight mean of z-scored scores, `--ensemble`): alone logsumexp 0.6245 (+1.2 over
+    the better single), mixed best 0.6930 (w 0.5), below BCE alone mixed (0.6955). The two cross-encoders differ a
+    little, but mixing with the first stage already supplies that complementary signal: same model, different
+    loss is not diverse enough to justify 2x test inference.
   - Fine-tuning lifts the cross-encoder alone by ~16-26 points, but it only beats the first stage when mixed with it:
     the two make different errors.
 - **Cost:** per-review test reranking is 19,858 x 100 x 5 = 9.9M pairs, ~6.5 h on the L4 in fp32 (~400 pairs/s);
