@@ -18,7 +18,7 @@ Test (each only if its best setting beats the first stage on dev), memory = all 
 
 Usage (after `python3 src/dense.py --model e5 --train`):
     python3 src/knn.py
-    python3 src/knn.py --smoke      # base e5, tiny subsets (Mac)
+    python3 src/knn.py --smoke      # base e5, tiny subsets (Mac); writes *_smoke files only
 """
 import argparse
 import random
@@ -187,6 +187,7 @@ def main():
     memory = build_memory(model, [(q, q["item_id"]) for q in train_gold], item_index, query_prefix, args)
     query_embeddings = encode_queries(model, test, query_prefix, args)
     ranked, pool_idx, pool_scores = [], [], []
+    suffix = "_smoke" if args.smoke else ""  # a smoke run must never overwrite the real test outputs
     for start in range(0, len(test), 1024):  # chunked so the (queries x catalog) matrix fits in memory
         chunk, chunk_embeddings = test[start:start + 1024], query_embeddings[start:start + 1024]
         neighbors = nearest(chunk, chunk_embeddings, memory, args.alpha)
@@ -200,9 +201,9 @@ def main():
             pool_idx.append(pool)
             pool_scores.append(fused.gather(1, pool))  # first-stage score of every pool item, neighbours included
     if ranked:
-        write_submission(test, [[item_ids[j] for j in row] for row in ranked], item_ids, OUT_DIR / "knn_top10.csv")
+        write_submission(test, [[item_ids[j] for j in row] for row in ranked], item_ids, OUT_DIR / f"knn_top10{suffix}.csv")
     if pool_idx:
-        path = OUT_DIR / "candidates" / "test_knn.npz"
+        path = OUT_DIR / "candidates" / f"test_knn{suffix}.npz"
         path.parent.mkdir(parents=True, exist_ok=True)
         np.savez(path, query_ids=np.array([q["query_id"] for q in test]),
                  fused_idx=torch.cat(pool_idx).int().numpy(), fused_scores=torch.cat(pool_scores).numpy())
