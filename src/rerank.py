@@ -24,7 +24,7 @@ from pathlib import Path
 
 import numpy as np
 import torch
-from datasets import Dataset, Features, LargeList, Value
+from datasets import Dataset
 from sentence_transformers.cross_encoder import CrossEncoder, CrossEncoderTrainer, CrossEncoderTrainingArguments
 from sentence_transformers.cross_encoder.losses import BinaryCrossEntropyLoss, LambdaLoss, RankNetLoss
 
@@ -102,17 +102,23 @@ def ranked_ids(scores, candidate_rows, item_ids):
 
 
 def fine_tune(model, train, candidate_rows, item_index, item_texts, args, output_dir):
+    # rows hold text indices, turned into text per batch: the texts repeated for every pair ran out of RAM at 2 epochs
+    pool, spans = [], []  # query texts, stored once
+    for q in train:
+        texts = query_texts(q, args.query_form)
+        spans.append(range(len(pool), len(pool) + len(texts)))
+        pool += texts
     rng = random.Random(SEED)
     rows = {"query": [], "docs": [], "labels": []}
     for _ in range(args.epochs):  # fresh negatives each epoch, then one pass over all of them
-        for q, row in zip(train, candidate_rows):
+        for q, row, span in zip(train, candidate_rows, spans):
             gold = item_index[q["item_id"]]
             listed = [gold] + rng.sample([j for j in row if j != gold], args.negatives)
             rng.shuffle(listed)  # gold position carries no signal
-            docs, labels = [item_texts[j] for j in listed], [float(j == gold) for j in listed]
-            for text in query_texts(q, args.query_form):
-                rows["query"].append(text)
-                rows["docs"].append(docs)
+            labels = [float(j == gold) for j in listed]
+            for t in span:
+                rows["query"].append(t)
+                rows["docs"].append(listed)
                 rows["labels"].append(labels)
     batch_size = args.train_batch
     if args.loss == "bce":  # pointwise: the same (query, item) pairs, one label each, same pairs per step
@@ -133,10 +139,16 @@ def fine_tune(model, train, candidate_rows, item_index, item_texts, args, output
         report_to="none",
         seed=SEED,
     )
-    # large_* types: 64-bit offsets, the item texts repeated for every pair pass 2 GB (string overflows at 2 epochs)
-    text, number = Value("large_string"), Value("float64")
-    types = {"query": text, "doc": text, "label": number, "docs": LargeList(text), "labels": LargeList(number)}
-    dataset = Dataset.from_dict(rows, features=Features({column: types[column] for column in rows}))
+    def to_text(batch):  # column order = loss input order: query, item(s), label(s)
+        texts = {"query": [pool[t] for t in batch["query"]]}
+        if "doc" in batch:
+            texts["doc"] = [item_texts[j] for j in batch["doc"]]
+        else:
+            texts["docs"] = [[item_texts[j] for j in docs] for docs in batch["docs"]]
+        return texts | {column: batch[column] for column in ("label", "labels") if column in batch}
+
+    dataset = Dataset.from_dict(rows)
+    dataset.set_transform(to_text)
     CrossEncoderTrainer(model=model, args=training_args, train_dataset=dataset,
                         loss=LOSSES[args.loss](model)).train()
     model.save_pretrained(str(output_dir))
