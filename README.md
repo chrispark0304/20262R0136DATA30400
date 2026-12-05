@@ -49,6 +49,8 @@ for m in minilm contriever e5 bert; do python3 src/dense.py --model $m --train 2
 |---|---|---|
 | BM25 | 0.3325 | 0.36367 |
 | Dense e5-base-v2, fine-tuned (concat query) | 0.6300 | 0.64407 |
+| BM25 + dense, parallel z-score fusion (BM25 weight 0.1) | 0.6415 | 0.65605 |
+| + cross-encoder rerank (MiniLM-L6 fine-tuned, per-review, logsumexp, mixed w 0.5) | 0.6955 | 0.71608 |
 
 ## LLM usage
 

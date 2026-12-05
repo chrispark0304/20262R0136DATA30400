@@ -58,6 +58,22 @@ list-wise softmax loss with in-batch negatives (scale 20), warmup 10%.
   **parallel z-score alpha 0.1: 0.6415/0.9330** (best; 0.2 0.6380/0.9300, then falls steadily to BM25 at 1.0).
   Union of both top-100: 0.9420 (BM25-only hits 1.7%, dense-only 24.9%).
   -> BM25 helps only as a small correction to the dense score; serial use hurts. alpha picked on dev (optimistic).
+- **Kaggle:** fused alpha 0.1 0.65605 (dense alone 0.64407).
+- **Train-item exclusion test (`src/exclude_train_items.py`):** dropping the 20k train_gold items from the fused
+  test ranking gives Kaggle 0.35784 (from 0.65605): about 45% of the correct test hits are train items, so the
+  "test items are disjoint from train items" hypothesis is rejected. Train items make up 40% of the catalog, so
+  test items look sampled from the whole catalog. Dev cannot show this: each item appears once in train_gold, so
+  a dev gold item is never one of the other train items.
+
+## 9. Train reviews as item-side evidence — idea
+- **Structure:** for the 20k catalog items that appear in train_gold, add what their train reviews say to the item
+  representation: e.g. item vector + mean of its train review vectors, or match the test query against train
+  queries (query-to-query similarity) and vote for their items. Uses only the provided training data.
+- **Why:** about 45% of correct test hits are train items (see 5), and reviews of the same product share wording
+  that product metadata lacks.
+- **Evaluation problem:** dev never has this case. Simulate it by splitting a dev query's 5 reviews: some as the
+  item's "train reviews", the rest as the query.
+- **Result:** not started.
 - **Code:** `src/candidates.py` (saves BM25 / dense / fused alpha 0.1 top-1000 for train/dev/test for reranking)
 
 ## 6. Late-interaction reranker (ColBERT-style MaxSim) — planned
@@ -74,10 +90,25 @@ list-wise softmax loss with in-batch negatives (scale 20), warmup 10%.
   (each review paired with the item, 5 logits combined by mean / max / logsumexp; nothing cut from the query side).
   Models: cross-encoder/ms-marco-MiniLM-L6-v2 / L12-v2 (MS MARCO only, no Amazon data on the cards).
 - **Why:** full token-level attention between reviews and item text; the standard reranker from the course.
-- **Planned fine-tuning (learning-to-rank comparison):** 1 gold + hard negatives from the first-stage train
-  candidates; pointwise (BinaryCrossEntropy) vs pairwise (RankNet) vs listwise (ListNet / LambdaLoss) losses.
-- **Result:** zero-shot pending.
-- **Code:** `src/rerank.py`
+- **Fine-tuning (learning-to-rank):** each of the 18k train queries gets its gold item + 15 hard negatives sampled
+  from its fused top-100; 1 epoch, 16 queries (256 pairs) per step, lr 2e-5. Per-review training pairs every review
+  with the same 16 items. Losses: pointwise (BinaryCrossEntropy), pairwise (RankNet), listwise (LambdaLoss).
+- **Final score:** (1-w) * z(first-stage score) + w * z(cross-encoder score) over the top-100, w picked on dev.
+- **Result (minilm6, reranking fused top-100, dev R@10; first stage 0.6415, ceiling R@100 0.9330):**
+  - zero-shot, alone: concat 0.2860; per-review mean 0.4390, logsumexp 0.4015, max 0.3785. All below the first
+    stage and below zero-shot e5 (0.5080). Hypothesis: MS MARCO pairs a short question with an answering passage,
+    not reviews with product metadata.
+  - fine-tuned BCE, concat: alone 0.5505; mixed best 0.6635 (w 0.3).
+  - **fine-tuned BCE, per-review:** alone mean 0.5985 / max 0.5775 / logsumexp 0.6025; mixed best mean 0.6890
+    (w 0.4), max 0.6885 (w 0.4), **logsumexp 0.6955 (w 0.5)**. Per-review beats concat by ~3 points mixed, ~5 alone
+    (no 512-token cut). The three combiners are within dev noise (std. error ~0.01).
+  - Fine-tuning lifts the cross-encoder alone by ~16-26 points, but it only beats the first stage when mixed with it:
+    the two make different errors.
+- **Cost:** per-review test reranking is 19,858 x 100 x 5 = 9.9M pairs, ~6.5 h on the L4 in fp32 (~400 pairs/s);
+  inference now runs under fp16 autocast.
+- **Kaggle:** per-review BCE, logsumexp, w 0.5: **0.71608** (fused first stage 0.65605; dev gain +5.4 -> Kaggle
+  +6.0, so the dev-picked w did not overfit). RankNet / LambdaLoss, larger models (electra-base, e5_ft init) pending.
+- **Code:** `src/rerank.py --train --loss {bce,ranknet,lambda} --query-form {concat,per-review} [--test]`
 
 ## 8. Feature-based learning-to-rank (LambdaMART) — planned
 - **Structure:** gradient-boosted trees (LightGBM lambdarank) over per-candidate features: BM25 / dense / reranker

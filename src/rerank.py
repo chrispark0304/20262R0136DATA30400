@@ -14,6 +14,8 @@ Usage (after `python3 src/candidates.py`):
     python3 src/rerank.py --train --loss lambda                  # fine-tune, saves checkpoints/rerank_<name>
     python3 src/rerank.py --reranker checkpoints/rerank_<name> --test   # reuse a checkpoint, write test CSV
     python3 src/rerank.py --smoke --train                        # tiny run on random candidates (no candidates file)
+    python3 src/rerank.py --ensemble <name> <name> ... [--test]  # mix saved scores (outputs/scores/), no model
+Every model run saves its dev (and test) scores to outputs/scores/<name>_<split>.npz.
 """
 import argparse
 import random
@@ -36,6 +38,7 @@ RERANKERS = {
 }
 LOSSES = {"bce": BinaryCrossEntropyLoss, "ranknet": RankNetLoss, "lambda": LambdaLoss}
 WEIGHTS = [w / 10 for w in range(11)]
+SCORES_DIR = OUT_DIR / "scores"
 
 
 def load_candidates(split, queries, first_stage, depth):
@@ -57,8 +60,10 @@ def query_texts(query, query_form):
 
 
 def predict(model, pairs, batch_size):
-    # raw logits, so per-review scores are combined before any squashing
-    return model.predict(pairs, batch_size=batch_size, activation_fn=torch.nn.Identity(), show_progress_bar=True)
+    # raw logits, so per-review scores are combined before any squashing.
+    # fp16 matmuls on GPU (~2x faster; weights stay fp32, so training is unaffected); predict returns fp32 numpy
+    with torch.autocast("cuda", dtype=torch.float16, enabled=torch.cuda.is_available()):
+        return model.predict(pairs, batch_size=batch_size, activation_fn=torch.nn.Identity(), show_progress_bar=True)
 
 
 def rerank_scores(model, queries, candidate_rows, item_texts, query_form, batch_size):
@@ -74,6 +79,20 @@ def rerank_scores(model, queries, candidate_rows, item_texts, query_form, batch_
 
 def zscore(scores):
     return (scores - scores.mean(dim=1, keepdim=True)) / scores.std(dim=1, keepdim=True).clamp_min(1e-6)
+
+
+def save_scores(name, split, candidate_rows, scores):
+    SCORES_DIR.mkdir(parents=True, exist_ok=True)
+    np.savez(SCORES_DIR / f"{name}_{split}.npz", candidate_rows=candidate_rows,
+             **{method: method_scores.numpy() for method, method_scores in scores.items()})
+
+
+def load_ensemble(names, split, candidate_rows):
+    """Equal-weight mean of each run's z-scored scores (loss scales differ; equal weights leave nothing to overfit)."""
+    runs = [np.load(SCORES_DIR / f"{name}_{split}.npz") for name in names]
+    assert all(np.array_equal(run["candidate_rows"], candidate_rows) for run in runs), "scores of other candidates"
+    methods = [m for m in runs[0].files if m != "candidate_rows" and all(m in run.files for run in runs)]
+    return {m: sum(zscore(torch.from_numpy(run[m])) for run in runs) / len(runs) for m in methods}
 
 
 def ranked_ids(scores, candidate_rows, item_ids):
@@ -133,6 +152,8 @@ def main():
     parser.add_argument("--epochs", type=int, default=1)
     parser.add_argument("--lr", type=float, default=2e-5)
     parser.add_argument("--test", action="store_true", help="rerank test with the best dev setting, write a CSV")
+    parser.add_argument("--ensemble", nargs="+", metavar="NAME",
+                        help="average saved scores of these runs (outputs/scores/NAME_{dev,test}.npz), no model")
     parser.add_argument("--smoke", action="store_true")
     args = parser.parse_args()
 
@@ -148,19 +169,28 @@ def main():
     else:
         candidates = lambda split, queries: load_candidates(split, queries, args.first_stage, args.depth)
 
-    model = CrossEncoder(RERANKERS.get(args.reranker, args.reranker), num_labels=1, max_length=args.max_len)
-    name = Path(RERANKERS.get(args.reranker, args.reranker)).name.removeprefix("rerank_")
-    if args.train:
-        name = f"{args.reranker}_{args.query_form}_{args.loss}" + ("_smoke" if args.smoke else "")
-        fine_tune(model, train, candidates("train", train)[0], item_index, item_texts, args,
-                  ROOT / "checkpoints" / f"rerank_{name}")
+    if args.ensemble:
+        name = "ensemble_" + "+".join(args.ensemble)
+        score = lambda split, queries, rows: load_ensemble(args.ensemble, split, rows)
+    else:
+        model = CrossEncoder(RERANKERS.get(args.reranker, args.reranker), num_labels=1, max_length=args.max_len)
+        name = Path(RERANKERS.get(args.reranker, args.reranker)).name.removeprefix("rerank_")
+        if args.train:
+            name = f"{args.reranker}_{args.query_form}_{args.loss}" + ("_smoke" if args.smoke else "")
+            fine_tune(model, train, candidates("train", train)[0], item_index, item_texts, args,
+                      ROOT / "checkpoints" / f"rerank_{name}")
+
+        def score(split, queries, rows):
+            scores = rerank_scores(model, queries, rows, item_texts, args.query_form, args.batch_size)
+            save_scores(name, split, rows, scores)
+            return scores
 
     dev_rows, dev_first = candidates("dev", dev)
     first_stage = [[item_ids[j] for j in row] for row in dev_rows]
     print(f"first stage ({args.first_stage}) R@{TOP_K} {recall_at_k(first_stage, dev):.4f}  "
           f"R@{args.depth} (ceiling) {recall_at_k(first_stage, dev, k=args.depth):.4f}", flush=True)
     best = (-1.0, None, None)
-    for method, scores in rerank_scores(model, dev, dev_rows, item_texts, args.query_form, args.batch_size).items():
+    for method, scores in score("dev", dev, dev_rows).items():
         line = []
         for w in WEIGHTS:  # w 0 = first stage alone, w 1 = cross-encoder alone
             r10 = recall_at_k(ranked_ids((1 - w) * zscore(dev_first) + w * zscore(scores), dev_rows, item_ids), dev)
@@ -171,7 +201,7 @@ def main():
 
     if args.test:
         test_rows, test_first = candidates("test", test)
-        scores = rerank_scores(model, test, test_rows, item_texts, args.query_form, args.batch_size)[best[1]]
+        scores = score("test", test, test_rows)[best[1]]
         mixed = (1 - best[2]) * zscore(test_first) + best[2] * zscore(scores)
         write_submission(test, ranked_ids(mixed, test_rows, item_ids), item_ids, OUT_DIR / f"rerank_{name}.csv")
 
