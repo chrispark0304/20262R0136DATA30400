@@ -1,13 +1,15 @@
 """METHODS #9: kNN over train queries. A test query that reads like a train query is likely about that query's item.
 
-Score = first-stage fused score (as in candidates.py) + gamma * max(0, knn - tau) on each train query's item,
-knn = per-query z-score of the similarity between the test query and every train query (memory):
-    dense : e5 fine-tuned vectors (concat queries), bm25 : BM25 over the train query texts, both : 0.1 bm25 + 0.9 dense
+knn = per-query z-score of the similarity between the query and every train query (memory):
+    dense : e5 fine-tuned vectors (concat queries), both : 0.1 * BM25 over the train query texts + 0.9 * dense
+Insertion: top-10 = the first (10 - m) first-stage items + the items of the m nearest train queries, applied only when
+the nearest neighbour stands out (z of 1st - z of 2nd > margin). Recall@10 ignores order inside the top-10, so this
+gives up at most m first-stage slots. (Adding a score bonus instead pulled many train items into every top-10.)
 
 Dev simulation (dev gold items never have train reviews): half of dev ("seen") keeps 3 reviews as the query and puts
 the other 2 into the memory under its gold item; the other half ("unseen") keeps all 5 reviews and has no memory entry.
 Overall = 0.4 * seen + 0.6 * unseen (about 40% of test gold items are train items, METHODS 5).
-Test: memory = all 20k train_gold queries; writes outputs/knn_top10.csv and outputs/candidates/test_knn.npz.
+Test (only if a setting beats the first stage on dev): memory = all 20k train_gold queries -> outputs/knn_top10.csv.
 
 Usage (after `python3 src/dense.py --model e5 --train`):
     python3 src/knn.py
@@ -17,17 +19,16 @@ import argparse
 import random
 
 import bm25s
-import numpy as np
 import torch
 from sentence_transformers import SentenceTransformer
 
-from candidates import POOL, bm25_full_scores, zscore
+from candidates import bm25_full_scores, zscore
 from data import OUT_DIR, ROOT, SEED, TOP_K, item_text, load_all, query_text, set_seed, split_dev, write_submission
 from dense import MODELS, encode_items, encode_queries
 
-SIMILARITIES = ("dense", "bm25", "both")
-GAMMAS = (0.25, 0.5, 1.0, 2.0)
-TAUS = (1.0, 2.0, 3.0)
+SIMILARITIES = ("dense", "both")
+INSERTS = (1, 2, 3)
+MARGINS = (0.0, 0.5, 1.0)
 SEEN_SHARE = 0.4
 
 
@@ -37,34 +38,45 @@ def bm25_index(texts):
     return retriever
 
 
-def fused_scores(queries, query_embeddings, catalog_bm25, item_embeddings, alpha):
-    """(queries, catalog) first-stage score, same formula as candidates.py."""
+def fused_top(queries, query_embeddings, catalog_bm25, item_embeddings, alpha):
+    """(queries, 10) catalog indices of the first stage, same score as candidates.py."""
     bm25 = bm25_full_scores(catalog_bm25, queries).to(item_embeddings.device)
-    return alpha * zscore(bm25) + (1 - alpha) * zscore((query_embeddings @ item_embeddings.T).float())
+    fused = alpha * zscore(bm25) + (1 - alpha) * zscore((query_embeddings @ item_embeddings.T).float())
+    return torch.topk(fused, TOP_K, dim=1).indices
 
 
-def knn_scores(queries, query_embeddings, memory_bm25, memory_embeddings, alpha):
-    """{similarity: (queries, memory) z-scored similarity to every train query}"""
+def nearest(queries, query_embeddings, memory, alpha):
+    """{similarity: ((queries, max m) items of the nearest train queries, (queries,) z of 1st, z gap 1st - 2nd)}"""
+    memory_embeddings, memory_bm25, memory_items = memory
     dense = zscore((query_embeddings @ memory_embeddings.T).float())
     bm25 = zscore(bm25_full_scores(memory_bm25, queries).to(dense.device))
-    return {"dense": dense, "bm25": bm25, "both": alpha * bm25 + (1 - alpha) * dense}
+    result = {}
+    for similarity, scores in (("dense", dense), ("both", alpha * bm25 + (1 - alpha) * dense)):
+        top = torch.topk(scores, max(INSERTS) + 1, dim=1)
+        result[similarity] = (memory_items[top.indices[:, :max(INSERTS)]], top.values[:, 0],
+                              top.values[:, 0] - top.values[:, 1])
+    return result
 
 
-def add_bonus(fused, knn, memory_items, gamma, tau):
-    """Bonus only where a train query is unusually similar; memory items are distinct, so each item gets <= 1 bonus."""
-    return fused.index_add(1, memory_items, gamma * (knn - tau).clamp_min(0))
+def insert_neighbors(first_top, neighbor_items, gap, m, margin):
+    """-> (queries, 10): first (10 - m) first-stage items + m neighbour items where gap > margin, filled up in order."""
+    rows = []
+    for top, neighbors, stands_out in zip(first_top.tolist(), neighbor_items[:, :m].tolist(), (gap > margin).tolist()):
+        picks = top[:TOP_K - m] + neighbors if stands_out else []
+        rows.append(list(dict.fromkeys(picks + top))[:TOP_K])  # dict keeps order and drops duplicates
+    return torch.tensor(rows)
 
 
 def build_memory(model, memory, item_index, query_prefix, args):
     """memory: list of (query-like dict with reviews, item_id) -> (embeddings, BM25 index, catalog indices)"""
     texts = [query for query, _ in memory]
-    items = torch.tensor([item_index[item_id] for _, item_id in memory])
     embeddings = encode_queries(model, texts, query_prefix, args)
-    return embeddings, bm25_index([query_text(query) for query in texts]), items.to(embeddings.device)
+    items = torch.tensor([item_index[item_id] for _, item_id in memory], device=embeddings.device)
+    return embeddings, bm25_index([query_text(query) for query in texts]), items
 
 
 def simulate_dev(dev, train):
-    """-> (queries, seen flags, extra memory entries) with the seen half's reviews split 3 (query) / 2 (memory)."""
+    """-> (queries, seen flags, memory) with the seen half's reviews split 3 (query) / 2 (memory)."""
     rng = random.Random(SEED)
     order = list(range(len(dev)))
     rng.shuffle(order)
@@ -109,58 +121,50 @@ def main():
 
     # dev simulation
     queries, seen, memory = simulate_dev(dev, train)
-    memory_embeddings, memory_bm25, memory_items = build_memory(model, memory, item_index, query_prefix, args)
+    memory = build_memory(model, memory, item_index, query_prefix, args)
     query_embeddings = encode_queries(model, queries, query_prefix, args)
-    fused = fused_scores(queries, query_embeddings, catalog_bm25, item_embeddings, args.alpha)
-    knn = knn_scores(queries, query_embeddings, memory_bm25, memory_embeddings, args.alpha)
-    gold = torch.tensor([item_index[q["item_id"]] for q in dev], device=fused.device)
-    seen = seen.to(fused.device)
+    first_top = fused_top(queries, query_embeddings, catalog_bm25, item_embeddings, args.alpha).cpu()
+    neighbors = nearest(queries, query_embeddings, memory, args.alpha)
+    gold = torch.tensor([item_index[q["item_id"]] for q in dev])
 
-    def report(label, scores):
-        hit = (torch.topk(scores, TOP_K, dim=1).indices == gold[:, None]).any(dim=1).float()
+    def report(label, ranked):
+        hit = (ranked == gold[:, None]).any(dim=1).float()
         seen_r10, unseen_r10 = hit[seen].mean().item(), hit[~seen].mean().item()
         overall = SEEN_SHARE * seen_r10 + (1 - SEEN_SHARE) * unseen_r10
         print(f"{label:<34} seen {seen_r10:.4f}  unseen {unseen_r10:.4f}  overall {overall:.4f}", flush=True)
         return overall
 
     print(f"dev simulation: {seen.sum().item()} seen (3-review query, 2 reviews in memory), "
-          f"{(~seen).sum().item()} unseen; memory {len(memory):,} entries", flush=True)
-    for similarity, scores in knn.items():  # can the memory entry of the gold item be found at all?
-        found = memory_items[torch.topk(scores[seen], 10, dim=1).indices] == gold[seen][:, None]
-        print(f"neighbors ({similarity}): gold item's train query at rank 1 {found[:, 0].float().mean():.4f}, "
-              f"top-10 {found.any(dim=1).float().mean():.4f}", flush=True)
-    best = (report("no kNN (first stage)", fused), None, 0.0, 0.0)
+          f"{(~seen).sum().item()} unseen; memory {len(memory[2]):,} entries", flush=True)
+    for similarity, (items, top_z, gap) in neighbors.items():
+        items, top_z, gap = items.cpu(), top_z.cpu(), gap.cpu()
+        print(f"neighbors ({similarity}): gold at rank 1 {(items[seen, 0] == gold[seen]).float().mean():.4f}  "
+              f"1st z seen {top_z[seen].mean():.2f} / unseen {top_z[~seen].mean():.2f}  "
+              f"gap 1st-2nd seen {gap[seen].mean():.2f} / unseen {gap[~seen].mean():.2f}", flush=True)
+    best = (report("no kNN (first stage)", first_top), None, 0, 0.0)
     for similarity in SIMILARITIES:
-        for gamma in GAMMAS:
-            for tau in TAUS:
-                overall = report(f"kNN {similarity} gamma {gamma} tau {tau}",
-                                 add_bonus(fused, knn[similarity], memory_items, gamma, tau))
-                best = max(best, (overall, similarity, gamma, tau), key=lambda b: b[0])
-    print(f"best on dev simulation: {best[1]}, gamma {best[2]}, tau {best[3]}, overall R@{TOP_K} {best[0]:.4f}",
+        items, _, gap = (tensor.cpu() for tensor in neighbors[similarity])
+        for m in INSERTS:
+            for margin in MARGINS:
+                overall = report(f"insert {similarity} m {m} margin {margin}",
+                                 insert_neighbors(first_top, items, gap, m, margin))
+                best = max(best, (overall, similarity, m, margin), key=lambda b: b[0])
+    print(f"best on dev simulation: {best[1]}, m {best[2]}, margin {best[3]}, overall R@{TOP_K} {best[0]:.4f}",
           flush=True)
     if best[1] is None:
         return
 
     # test: memory = every train_gold query
-    _, similarity, gamma, tau = best
-    memory_embeddings, memory_bm25, memory_items = build_memory(
-        model, [(q, q["item_id"]) for q in train_gold], item_index, query_prefix, args)
+    _, similarity, m, margin = best
+    memory = build_memory(model, [(q, q["item_id"]) for q in train_gold], item_index, query_prefix, args)
     query_embeddings = encode_queries(model, test, query_prefix, args)
-    top_idx, top_scores = [], []
+    ranked = []
     for start in range(0, len(test), 1024):  # chunked so the (queries x catalog) matrix fits in memory
         chunk, chunk_embeddings = test[start:start + 1024], query_embeddings[start:start + 1024]
-        scores = add_bonus(fused_scores(chunk, chunk_embeddings, catalog_bm25, item_embeddings, args.alpha),
-                           knn_scores(chunk, chunk_embeddings, memory_bm25, memory_embeddings, args.alpha)[similarity],
-                           memory_items, gamma, tau)
-        top = torch.topk(scores, k=min(POOL, scores.shape[1]), dim=1)
-        top_idx.append(top.indices.int().cpu())
-        top_scores.append(top.values.cpu())
-    top_idx, top_scores = torch.cat(top_idx).numpy(), torch.cat(top_scores).numpy()
-    (OUT_DIR / "candidates").mkdir(parents=True, exist_ok=True)
-    np.savez(OUT_DIR / "candidates" / "test_knn.npz", query_ids=np.array([q["query_id"] for q in test]),
-             fused_knn_idx=top_idx, fused_knn_scores=top_scores)
-    write_submission(test, [[item_ids[j] for j in row[:TOP_K]] for row in top_idx], item_ids,
-                     OUT_DIR / "knn_top10.csv")
+        items, _, gap = (tensor.cpu() for tensor in nearest(chunk, chunk_embeddings, memory, args.alpha)[similarity])
+        first = fused_top(chunk, chunk_embeddings, catalog_bm25, item_embeddings, args.alpha).cpu()
+        ranked += insert_neighbors(first, items, gap, m, margin).tolist()
+    write_submission(test, [[item_ids[j] for j in row] for row in ranked], item_ids, OUT_DIR / "knn_top10.csv")
 
 
 if __name__ == "__main__":
