@@ -15,6 +15,7 @@ Usage (after `python3 src/candidates.py`):
     python3 src/rerank.py --reranker checkpoints/rerank_<name> --test   # reuse a checkpoint, write test CSV
     python3 src/rerank.py --smoke --train                        # tiny run on random candidates (no candidates file)
     python3 src/rerank.py --ensemble <name> <name> ... [--test]  # mix saved scores (outputs/scores/), no model
+    python3 src/rerank.py --reranker checkpoints/rerank_<name> --test --test-candidates test_knn   # src/knn.py pool
 Every model run saves its dev (and test) scores to outputs/scores/<name>_<split>.npz.
 """
 import argparse
@@ -103,15 +104,16 @@ def ranked_ids(scores, candidate_rows, item_ids):
 def fine_tune(model, train, candidate_rows, item_index, item_texts, args, output_dir):
     rng = random.Random(SEED)
     rows = {"query": [], "docs": [], "labels": []}
-    for q, row in zip(train, candidate_rows):
-        gold = item_index[q["item_id"]]
-        listed = [gold] + rng.sample([j for j in row if j != gold], args.negatives)
-        rng.shuffle(listed)  # gold position carries no signal
-        docs, labels = [item_texts[j] for j in listed], [float(j == gold) for j in listed]
-        for text in query_texts(q, args.query_form):
-            rows["query"].append(text)
-            rows["docs"].append(docs)
-            rows["labels"].append(labels)
+    for _ in range(args.epochs):  # fresh negatives each epoch, then one pass over all of them
+        for q, row in zip(train, candidate_rows):
+            gold = item_index[q["item_id"]]
+            listed = [gold] + rng.sample([j for j in row if j != gold], args.negatives)
+            rng.shuffle(listed)  # gold position carries no signal
+            docs, labels = [item_texts[j] for j in listed], [float(j == gold) for j in listed]
+            for text in query_texts(q, args.query_form):
+                rows["query"].append(text)
+                rows["docs"].append(docs)
+                rows["labels"].append(labels)
     batch_size = args.train_batch
     if args.loss == "bce":  # pointwise: the same (query, item) pairs, one label each, same pairs per step
         rows = {"query": [text for text, docs in zip(rows["query"], rows["docs"]) for _ in docs],
@@ -120,7 +122,7 @@ def fine_tune(model, train, candidate_rows, item_index, item_texts, args, output
         batch_size *= args.negatives + 1
     training_args = CrossEncoderTrainingArguments(
         output_dir=str(output_dir),
-        num_train_epochs=args.epochs,
+        num_train_epochs=1,  # the epochs are already in the rows
         per_device_train_batch_size=batch_size,
         learning_rate=args.lr,
         warmup_ratio=0.1,
@@ -152,6 +154,8 @@ def main():
     parser.add_argument("--epochs", type=int, default=1)
     parser.add_argument("--lr", type=float, default=2e-5)
     parser.add_argument("--test", action="store_true", help="rerank test with the best dev setting, write a CSV")
+    parser.add_argument("--test-candidates", default="test",
+                        help="outputs/candidates/<name>.npz used for test, e.g. test_knn (written by src/knn.py)")
     parser.add_argument("--ensemble", nargs="+", metavar="NAME",
                         help="average saved scores of these runs (outputs/scores/NAME_{dev,test}.npz), no model")
     parser.add_argument("--smoke", action="store_true")
@@ -176,7 +180,8 @@ def main():
         model = CrossEncoder(RERANKERS.get(args.reranker, args.reranker), num_labels=1, max_length=args.max_len)
         name = Path(RERANKERS.get(args.reranker, args.reranker)).name.removeprefix("rerank_")
         if args.train:
-            name = f"{args.reranker}_{args.query_form}_{args.loss}" + ("_smoke" if args.smoke else "")
+            name = (f"{args.reranker}_{args.query_form}_{args.loss}" + (f"_ep{args.epochs}" if args.epochs > 1 else "")
+                    + ("_smoke" if args.smoke else ""))  # epochs in the name: never overwrite the 1-epoch run
             fine_tune(model, train, candidates("train", train)[0], item_index, item_texts, args,
                       ROOT / "checkpoints" / f"rerank_{name}")
 
@@ -200,10 +205,12 @@ def main():
     print(f"best on dev: {best[1]}, weight {best[2]:.1f}, R@{TOP_K} {best[0]:.4f}", flush=True)
 
     if args.test:
-        test_rows, test_first = candidates("test", test)
-        scores = score("test", test, test_rows)[best[1]]
+        split = args.test_candidates  # scores / CSV names carry it, so a test_knn run never overwrites the test run
+        test_rows, test_first = candidates(split, test)
+        scores = score(split, test, test_rows)[best[1]]
         mixed = (1 - best[2]) * zscore(test_first) + best[2] * zscore(scores)
-        write_submission(test, ranked_ids(mixed, test_rows, item_ids), item_ids, OUT_DIR / f"rerank_{name}.csv")
+        write_submission(test, ranked_ids(mixed, test_rows, item_ids), item_ids,
+                         OUT_DIR / f"rerank_{name}{split.removeprefix('test')}.csv")
 
 
 if __name__ == "__main__":

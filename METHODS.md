@@ -90,11 +90,27 @@ list-wise softmax loss with in-batch negatives (scale 20), warmup 10%.
   > margin (Recall@10 ignores order, so at most m slots are given up): best dense, m 2, margin 0.5: seen 0.5810
   (+1.9), unseen 0.6410 (-0.2), overall 0.6170 (+0.6). Losses bounded as intended, gains small: only the 1st-3rd
   neighbours are used, and when the 1st neighbour is right the first stage often already has the item.
+- **Kaggle, insertion (first stage only):** 0.66713 vs 0.65605 for the first stage (+1.1), about twice the dev
+  simulation's +0.6, as expected: on test the query and the memory both have all 5 reviews.
+- **Result 3, candidate pool for the reranker** (R@100 = the reranker's ceiling; first stage seen 0.8850, unseen
+  0.9380, overall 0.9168):
+
+  | Pool (dense neighbours) | seen | unseen | overall |
+  |---|---|---|---|
+  | replace top-5 (first-stage top-95 + 5) | 0.9020 | 0.9370 | 0.9230 (+0.62) |
+  | replace top-10 | 0.9090 | 0.9350 | 0.9246 (+0.78) |
+  | replace top-20 (first-stage top-80 + 20) | 0.9160 | 0.9310 | 0.9250 (+0.82) |
+  | add top-20 (up to 120 candidates) | 0.9240 | 0.9380 | 0.9324 |
+
+  "both" similarity is 0.1-0.2 lower everywhere. "Replace" keeps the reranking cost and is the fair comparison;
+  "add" has no fair baseline (first-stage top-120 not measured), and its unseen cannot drop by construction. Seen
+  gains +3.1 in the pool vs +1.9 by insertion: the reranker, not a fixed slot, decides on the neighbours. With the
+  current reranker turning R@100 into R@10 at about 0.75 (0.6955 / 0.933) the expected gain is at most ~+0.6; the
+  reranker is not checked on the simulation (it would need the 3-review queries), only on Kaggle.
 - **Bottleneck:** query-to-query similarity quality (e5 fine-tuned only for query-to-item), not the combination rule.
-  Next: reranker ceiling R@100 when neighbours join the top-100 candidate pool; then better query-to-query
-  similarity (review-level 5x5 matching, or an encoder trained on train reviews split 2/3 of the same item).
-- **Kaggle:** insertion (first stage only) pending.
-- **Code:** `src/knn.py`
+  Next: better query-to-query similarity (review-level 5x5 matching, or an encoder trained on train reviews split
+  2/3 of the same item).
+- **Code:** `src/knn.py` (writes `outputs/knn_top10.csv` and the pool `outputs/candidates/test_knn.npz`), then `src/rerank.py --test --test-candidates test_knn`
 
 ## 6. Late-interaction reranker (ColBERT-style MaxSim) — planned
 - **Structure:** token-level vectors (projected to 128 dims); score = sum over review tokens of the max similarity to
@@ -126,12 +142,35 @@ list-wise softmax loss with in-batch negatives (scale 20), warmup 10%.
     max 0.5840 / logsumexp 0.6130 (all above BCE), mixed best mean 0.6860 (w 0.5), max 0.6770 (w 0.4), logsumexp
     0.6865 (w 0.5) (below BCE's 0.6955). Ranking-only loss reranks better alone; BCE's scores mix better with the
     first stage. Differences are within dev noise.
+  - fine-tuned LambdaLoss (listwise: the same gold-vs-negative pairs as RankNet, each weighted by how much fixing it
+    would raise NDCG under the current ranking, NDCGLoss2++ scheme, library defaults), per-review: alone mean 0.6205
+    / max 0.5800 / logsumexp 0.6135 (best alone of the three losses), mixed best mean 0.6915 (w 0.5), max 0.6755
+    (w 0.5), logsumexp 0.6875 (w 0.5). Order mixed: BCE 0.6955 > LambdaLoss 0.6915 > RankNet 0.6865, all within
+    dev noise. With one gold in a 16-item list the NDCG weight mostly tracks the gold's current rank, so little
+    room over RankNet.
   - ensemble BCE + RankNet (equal-weight mean of z-scored scores, `--ensemble`): alone logsumexp 0.6245 (+1.2 over
     the better single), mixed best 0.6930 (w 0.5), below BCE alone mixed (0.6955). The two cross-encoders differ a
     little, but mixing with the first stage already supplies that complementary signal: same model, different
     loss is not diverse enough to justify 2x test inference.
   - Fine-tuning lifts the cross-encoder alone by ~16-26 points, but it only beats the first stage when mixed with it:
     the two make different errors.
+- **Rerank depth (why 100):** first-stage R@k on dev: 100 0.9330, 150 0.9545, 200 0.9675, 300 0.9830, 500 0.9930,
+  1000 0.9955. Where the reranker's hits come from (per-review BCE, logsumexp, w 0.5), by the gold's first-stage
+  rank:
+
+  | Gold's first-stage rank | Queries | Reranked into top-10 |
+  |---|---|---|
+  | 1-10 | 1,283 | 94.9% (65 pushed out) |
+  | 11-20 | 216 | 45.4% |
+  | 21-50 | 233 | 24.5% |
+  | 51-100 | 134 | 13.4% |
+  | 101-200 (not reranked) | 69 | — |
+
+  The rows reproduce the dev score (1,218 + 98 + 57 + 18 = 1,391 / 2,000 = 0.6955). The share falls with depth, so
+  ranks 101-200 would add about 69 x 5-8% = ~5 queries (+0.2 points, extrapolated, not measured) for 2x inference
+  time, plus 100 more negatives that can push out top-10 golds. Depth stays 100. The larger loss is inside the pool:
+  294 golds at ranks 11-50 (15% of dev) not lifted into the top-10, and 65 top-10 golds pushed out: reranker quality,
+  not depth, is the lever (next: MiniLM-L12, more negatives).
 - **Cost:** per-review test reranking is 19,858 x 100 x 5 = 9.9M pairs, ~6.5 h on the L4 in fp32 (~400 pairs/s);
   inference now runs under fp16 autocast.
 - **Kaggle:** per-review BCE, logsumexp, w 0.5: **0.71608** (fused first stage 0.65605; dev gain +5.4 -> Kaggle

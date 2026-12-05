@@ -9,9 +9,12 @@ gives up at most m first-stage slots. (Adding a score bonus instead pulled many 
 Dev simulation (dev gold items never have train reviews): half of dev ("seen") keeps 3 reviews as the query and puts
 the other 2 into the memory under its gold item; the other half ("unseen") keeps all 5 reviews and has no memory entry.
 Overall = 0.4 * seen + 0.6 * unseen (about 40% of test gold items are train items, METHODS 5).
-Test (only if a setting beats the first stage on dev): memory = all 20k train_gold queries -> outputs/knn_top10.csv.
 Also reports the reranker's ceiling R@100 when the k nearest train queries' items join the first-stage top-100
 ("replace": same size, they take the last k slots; "add": up to 100 + k).
+Test (each only if its best setting beats the first stage on dev), memory = all 20k train_gold queries:
+    insertion -> outputs/knn_top10.csv
+    best "replace" pool -> outputs/candidates/test_knn.npz (same format as candidates.py, fused first-stage scores)
+                           for `python3 src/rerank.py ... --test --test-candidates test_knn`
 
 Usage (after `python3 src/dense.py --model e5 --train`):
     python3 src/knn.py
@@ -21,6 +24,7 @@ import argparse
 import random
 
 import bm25s
+import numpy as np
 import torch
 from sentence_transformers import SentenceTransformer
 
@@ -43,11 +47,16 @@ def bm25_index(texts):
     return retriever
 
 
-def fused_top(queries, query_embeddings, catalog_bm25, item_embeddings, alpha):
-    """(queries, 100) catalog indices of the first stage, same score as candidates.py."""
+def fused_scores(queries, query_embeddings, catalog_bm25, item_embeddings, alpha):
+    """(queries, catalog) first-stage scores, same as candidates.py."""
     bm25 = bm25_full_scores(catalog_bm25, queries).to(item_embeddings.device)
-    fused = alpha * zscore(bm25) + (1 - alpha) * zscore((query_embeddings @ item_embeddings.T).float())
-    return torch.topk(fused, POOL_SIZE, dim=1).indices
+    return alpha * zscore(bm25) + (1 - alpha) * zscore((query_embeddings @ item_embeddings.T).float())
+
+
+def neighbor_pool(first_top, neighbor_items, k):
+    """-> (queries, 100): first-stage top (100 - k) + k neighbour items, refilled from the first stage if duplicate."""
+    return torch.tensor([list(dict.fromkeys(first[:POOL_SIZE - k] + near[:k] + first))[:POOL_SIZE]
+                         for first, near in zip(first_top.tolist(), neighbor_items[:, :k].tolist())])
 
 
 def nearest(queries, query_embeddings, memory, alpha):
@@ -128,7 +137,8 @@ def main():
     queries, seen, memory = simulate_dev(dev, train)
     memory = build_memory(model, memory, item_index, query_prefix, args)
     query_embeddings = encode_queries(model, queries, query_prefix, args)
-    first_top = fused_top(queries, query_embeddings, catalog_bm25, item_embeddings, args.alpha).cpu()
+    first_top = torch.topk(fused_scores(queries, query_embeddings, catalog_bm25, item_embeddings, args.alpha),
+                           POOL_SIZE, dim=1).indices.cpu()
     neighbors = nearest(queries, query_embeddings, memory, args.alpha)
     gold = torch.tensor([item_index[q["item_id"]] for q in dev])
 
@@ -159,28 +169,44 @@ def main():
           flush=True)
 
     # candidate pool for the reranker: does adding the nearest train queries' items raise its ceiling?
-    report(f"pool: first stage top-{POOL_SIZE}", first_top)
+    best_pool = (report(f"pool: first stage top-{POOL_SIZE}", first_top), None, 0)
     for similarity in SIMILARITIES:
-        items = neighbors[similarity][0].cpu().tolist()
+        items = neighbors[similarity][0].cpu()
         for k in POOL_NEIGHBORS:
-            for keep, label in ((POOL_SIZE - k, "replace"), (POOL_SIZE, "add")):  # same size / k more
-                pools = [list(dict.fromkeys(first[:keep] + near[:k] + first))[:keep + k]
-                         for first, near in zip(first_top.tolist(), items)]
-                report(f"pool: {label} {similarity} top-{k}", pools)
-    if best[1] is None:
+            overall = report(f"pool: replace {similarity} top-{k}", neighbor_pool(first_top, items, k))
+            best_pool = max(best_pool, (overall, similarity, k), key=lambda b: b[0])
+            # k more candidates; no fair baseline here (first-stage top-(100 + k) not measured)
+            report(f"pool: add {similarity} top-{k}", [list(dict.fromkeys(first + near))[:POOL_SIZE + k]
+                                                       for first, near in zip(first_top.tolist(), items[:, :k].tolist())])
+    print(f"best pool (same size) on dev simulation: {best_pool[1]}, top-{best_pool[2]}, "
+          f"overall R@{POOL_SIZE} {best_pool[0]:.4f}", flush=True)
+    if best[1] is None and best_pool[1] is None:
         return
 
     # test: memory = every train_gold query
-    _, similarity, m, margin = best
     memory = build_memory(model, [(q, q["item_id"]) for q in train_gold], item_index, query_prefix, args)
     query_embeddings = encode_queries(model, test, query_prefix, args)
-    ranked = []
+    ranked, pool_idx, pool_scores = [], [], []
     for start in range(0, len(test), 1024):  # chunked so the (queries x catalog) matrix fits in memory
         chunk, chunk_embeddings = test[start:start + 1024], query_embeddings[start:start + 1024]
-        items, _, gap = (tensor.cpu() for tensor in nearest(chunk, chunk_embeddings, memory, args.alpha)[similarity])
-        first = fused_top(chunk, chunk_embeddings, catalog_bm25, item_embeddings, args.alpha).cpu()
-        ranked += insert_neighbors(first, items, gap, m, margin).tolist()
-    write_submission(test, [[item_ids[j] for j in row] for row in ranked], item_ids, OUT_DIR / "knn_top10.csv")
+        neighbors = nearest(chunk, chunk_embeddings, memory, args.alpha)
+        fused = fused_scores(chunk, chunk_embeddings, catalog_bm25, item_embeddings, args.alpha).cpu()
+        first = torch.topk(fused, POOL_SIZE, dim=1).indices
+        if best[1] is not None:
+            items, _, gap = (tensor.cpu() for tensor in neighbors[best[1]])
+            ranked += insert_neighbors(first, items, gap, best[2], best[3]).tolist()
+        if best_pool[1] is not None:
+            pool = neighbor_pool(first, neighbors[best_pool[1]][0].cpu(), best_pool[2])
+            pool_idx.append(pool)
+            pool_scores.append(fused.gather(1, pool))  # first-stage score of every pool item, neighbours included
+    if ranked:
+        write_submission(test, [[item_ids[j] for j in row] for row in ranked], item_ids, OUT_DIR / "knn_top10.csv")
+    if pool_idx:
+        path = OUT_DIR / "candidates" / "test_knn.npz"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        np.savez(path, query_ids=np.array([q["query_id"] for q in test]),
+                 fused_idx=torch.cat(pool_idx).int().numpy(), fused_scores=torch.cat(pool_scores).numpy())
+        print(f"saved {path}", flush=True)
 
 
 if __name__ == "__main__":
