@@ -152,6 +152,8 @@ list-wise softmax loss with in-batch negatives (scale 20), warmup 10%.
     the better single), mixed best 0.6930 (w 0.5), below BCE alone mixed (0.6955). The two cross-encoders differ a
     little, but mixing with the first stage already supplies that complementary signal: same model, different
     loss is not diverse enough to justify 2x test inference.
+  - ensemble BCE + LambdaLoss: mixed best 0.6930, again below BCE alone (0.6955): same conclusion, two losses on
+    the same model add no diversity.
   - Fine-tuning lifts the cross-encoder alone by ~16-26 points, but it only beats the first stage when mixed with it:
     the two make different errors.
 - **Rerank depth (why 100):** first-stage R@k on dev: 100 0.9330, 150 0.9545, 200 0.9675, 300 0.9830, 500 0.9930,
@@ -171,10 +173,33 @@ list-wise softmax loss with in-batch negatives (scale 20), warmup 10%.
   time, plus 100 more negatives that can push out top-10 golds. Depth stays 100. The larger loss is inside the pool:
   294 golds at ranks 11-50 (15% of dev) not lifted into the top-10, and 65 top-10 golds pushed out: reranker quality,
   not depth, is the lever (next: MiniLM-L12, more negatives).
+- **After stage 2 (where the gold ends up, per-review LambdaLoss, mean, w 0.5, dev R@10 0.6915):**
+
+  | Gold's stage-2 rank | Queries |
+  |---|---|
+  | 1-10 | 1,383 (69.2%) |
+  | 11-20 | 207 (10.3%) |
+  | 21-30 | 89 (4.5%) |
+  | 31-50 | 106 (5.3%) |
+  | 51-100 | 81 (4.0%) |
+  | not in top-100 | 134 (6.7%) |
+
+  296 golds (14.8%) sit just below the cut at ranks 11-30: the room for a third stage that reorders only the
+  top-30 (30% of the stage-2 pairs, so a ~3x larger model at the same cost). How much of it a stronger model
+  recovers, and how many top-10 golds it pushes out, is not measured.
+- **Hub penalty (rejected on dev):** train_gold has one query per item (20,000 queries, 20,000 distinct items), so
+  an item in many queries' top-10 is suspect. Wrong top-10 items do appear in more dev queries' top-10 than gold
+  items (mean 1.73 vs 1.43), but mixed - beta * log(count) gives R@10 0.6905-0.6915 for beta 0.1-0.5 and 0.6860 at
+  0.8 (0.6915 without): no gain. Dev has 2,000 queries, so counts are mostly 1-2; test (19,858) would give ~10x
+  counts, but it cannot be checked offline and whether test also has one query per item is unknown. It would also
+  be transductive (uses all test queries together, no labels).
 - **Cost:** per-review test reranking is 19,858 x 100 x 5 = 9.9M pairs, ~6.5 h on the L4 in fp32 (~400 pairs/s);
   inference now runs under fp16 autocast.
 - **Kaggle:** per-review BCE, logsumexp, w 0.5: **0.71608** (fused first stage 0.65605; dev gain +5.4 -> Kaggle
-  +6.0, so the dev-picked w did not overfit). RankNet / LambdaLoss, larger models (electra-base, e5_ft init) pending.
+  +6.0, so the dev-picked w did not overfit). Per-review LambdaLoss, mean, w 0.5: **0.72011** (best so far, +0.4
+  over BCE). Dev ranked them the other way (0.6915 < 0.6955); both gaps are inside the noise (~±1 point on dev
+  2,000 queries, similar on Kaggle), so the two losses are tied, not ordered. Larger models (MiniLM-L12, 2 epochs,
+  electra-base, e5_ft init) pending.
 - **Code:** `src/rerank.py --train --loss {bce,ranknet,lambda} --query-form {concat,per-review} [--test]`
 
 ## 8. Feature-based learning-to-rank (LambdaMART) — planned

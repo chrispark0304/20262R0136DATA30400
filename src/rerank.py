@@ -16,6 +16,11 @@ Usage (after `python3 src/candidates.py`):
     python3 src/rerank.py --smoke --train                        # tiny run on random candidates (no candidates file)
     python3 src/rerank.py --ensemble <name> <name> ... [--test]  # mix saved scores (outputs/scores/), no model
     python3 src/rerank.py --reranker checkpoints/rerank_<name> --test --test-candidates test_knn   # src/knn.py pool
+Third stage (--rerank-on <run>): dev/test candidates = the top-depth of that run's stage-2 ranking (its saved scores mixed
+with the first stage as on dev), and the new model's scores mix with that stage-2 score. Train negatives still come
+from the first-stage top-depth (train has no stage-2 scores), the hardest part of the pool:
+    python3 src/rerank.py --reranker electra --train --loss lambda --query-form per-review --depth 30 \
+        --rerank-on minilm6_per-review_lambda --test
 Every model run saves its dev (and test) scores to outputs/scores/<name>_<split>.npz.
 """
 import argparse
@@ -42,10 +47,20 @@ WEIGHTS = [w / 10 for w in range(11)]
 SCORES_DIR = OUT_DIR / "scores"
 
 
-def load_candidates(split, queries, first_stage, depth):
+def load_candidates(split, queries, first_stage, depth, stage2=None):
+    """stage2 = (run name, method, w): rows / scores of that stage-2 ranking instead (not for train)."""
     candidates = np.load(OUT_DIR / "candidates" / f"{split}.npz")
     assert candidates["query_ids"].tolist() == [q["query_id"] for q in queries], split
-    return candidates[f"{first_stage}_idx"][:, :depth], torch.from_numpy(candidates[f"{first_stage}_scores"][:, :depth])
+    rows, scores = candidates[f"{first_stage}_idx"], torch.from_numpy(candidates[f"{first_stage}_scores"])
+    if stage2 is None or split == "train":
+        return rows[:, :depth], scores[:, :depth]
+    run, method, w = stage2
+    saved = np.load(SCORES_DIR / f"{run}_{split}.npz")
+    width = saved["candidate_rows"].shape[1]
+    assert np.array_equal(saved["candidate_rows"], rows[:, :width]), "stage-2 scores of other candidates"
+    mixed = (1 - w) * zscore(scores[:, :width]) + w * zscore(torch.from_numpy(saved[method]))
+    top = torch.topk(mixed, depth, dim=1)
+    return np.take_along_axis(rows[:, :width], top.indices.numpy(), axis=1), top.values
 
 
 def random_candidates(queries, item_index, depth):
@@ -174,6 +189,9 @@ def main():
                         help="outputs/candidates/<name>.npz used for test, e.g. test_knn (written by src/knn.py)")
     parser.add_argument("--ensemble", nargs="+", metavar="NAME",
                         help="average saved scores of these runs (outputs/scores/NAME_{dev,test}.npz), no model")
+    parser.add_argument("--rerank-on", metavar="RUN", help="third stage: rerank the top-depth of this saved stage-2 run")
+    parser.add_argument("--rerank-on-method", default="per-review mean", help="that run's best dev combiner")
+    parser.add_argument("--rerank-on-w", type=float, default=0.5, help="that run's best dev cross-encoder weight")
     parser.add_argument("--smoke", action="store_true")
     args = parser.parse_args()
 
@@ -187,17 +205,20 @@ def main():
         train, dev, test, args.depth = train[:32], dev[:20], test[:8], 20
         candidates = lambda split, queries: random_candidates(queries, item_index, args.depth)
     else:
-        candidates = lambda split, queries: load_candidates(split, queries, args.first_stage, args.depth)
+        stage2 = (args.rerank_on, args.rerank_on_method, args.rerank_on_w) if args.rerank_on else None
+        candidates = lambda split, queries: load_candidates(split, queries, args.first_stage, args.depth, stage2)
 
+    # a stage-3 run never overwrites a stage-2 run's checkpoint, scores or CSV
+    stage_tag = f"_top{args.depth}-of-{args.rerank_on}" if args.rerank_on else ""
     if args.ensemble:
-        name = "ensemble_" + "+".join(args.ensemble)
+        name = "ensemble_" + "+".join(args.ensemble) + stage_tag
         score = lambda split, queries, rows: load_ensemble(args.ensemble, split, rows)
     else:
         model = CrossEncoder(RERANKERS.get(args.reranker, args.reranker), num_labels=1, max_length=args.max_len)
-        name = Path(RERANKERS.get(args.reranker, args.reranker)).name.removeprefix("rerank_")
+        name = Path(RERANKERS.get(args.reranker, args.reranker)).name.removeprefix("rerank_") + stage_tag
         if args.train:
             name = (f"{args.reranker}_{args.query_form}_{args.loss}" + (f"_ep{args.epochs}" if args.epochs > 1 else "")
-                    + ("_smoke" if args.smoke else ""))  # epochs in the name: never overwrite the 1-epoch run
+                    + stage_tag + ("_smoke" if args.smoke else ""))  # epochs in the name: never overwrite the 1-epoch run
             fine_tune(model, train, candidates("train", train)[0], item_index, item_texts, args,
                       ROOT / "checkpoints" / f"rerank_{name}")
 
@@ -208,7 +229,7 @@ def main():
 
     dev_rows, dev_first = candidates("dev", dev)
     first_stage = [[item_ids[j] for j in row] for row in dev_rows]
-    print(f"first stage ({args.first_stage}) R@{TOP_K} {recall_at_k(first_stage, dev):.4f}  "
+    print(f"input ranking ({args.rerank_on or args.first_stage}) R@{TOP_K} {recall_at_k(first_stage, dev):.4f}  "
           f"R@{args.depth} (ceiling) {recall_at_k(first_stage, dev, k=args.depth):.4f}", flush=True)
     best = (-1.0, None, None)
     for method, scores in score("dev", dev, dev_rows).items():
