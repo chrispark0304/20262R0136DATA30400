@@ -22,6 +22,8 @@ from the first-stage top-depth (train has no stage-2 scores), the hardest part o
     python3 src/rerank.py --reranker electra --train --loss lambda --query-form per-review --depth 30 \
         --rerank-on minilm6_per-review_lambda --test
 Every model run saves its dev (and test) scores to outputs/scores/<name>_<split>.npz.
+Scoring runs in parts of 1,000 queries saved to outputs/scores/parts/ as they finish; if the runtime drops,
+rerun with the saved checkpoint (--reranker checkpoints/rerank_<name>, same other flags) and finished parts are reused.
 """
 import argparse
 import random
@@ -45,6 +47,7 @@ RERANKERS = {
 LOSSES = {"bce": BinaryCrossEntropyLoss, "ranknet": RankNetLoss, "lambda": LambdaLoss}
 WEIGHTS = [w / 10 for w in range(11)]
 SCORES_DIR = OUT_DIR / "scores"
+PART = 1000  # queries per saved scoring part: a dropped runtime loses at most one part
 
 
 def load_candidates(split, queries, first_stage, depth, stage2=None):
@@ -97,10 +100,28 @@ def zscore(scores):
     return (scores - scores.mean(dim=1, keepdim=True)) / scores.std(dim=1, keepdim=True).clamp_min(1e-6)
 
 
-def save_scores(name, split, candidate_rows, scores):
-    SCORES_DIR.mkdir(parents=True, exist_ok=True)
-    np.savez(SCORES_DIR / f"{name}_{split}.npz", candidate_rows=candidate_rows,
+def save_scores(path, candidate_rows, scores):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = path.with_suffix(".tmp.npz")  # written whole, then renamed: a dropped runtime leaves no broken file
+    np.savez(temporary, candidate_rows=candidate_rows,
              **{method: method_scores.numpy() for method, method_scores in scores.items()})
+    temporary.replace(path)
+
+
+def resumable_scores(name, split, queries, candidate_rows, score_part):
+    """score_part(queries, rows) -> {method: scores}, run on PART queries at a time; each finished part is saved to
+    outputs/scores/parts/ and reused by a rerun of the same model (a --train run deletes that model's old parts)."""
+    parts = []
+    for start in range(0, len(queries), PART):
+        path, rows = SCORES_DIR / "parts" / f"{name}__{split}__{start}.npz", candidate_rows[start:start + PART]
+        if path.exists() and np.array_equal((saved := np.load(path))["candidate_rows"], rows):
+            parts.append({method: torch.from_numpy(saved[method]) for method in saved.files if method != "candidate_rows"})
+            print(f"{name} {split}: part {start // PART + 1} loaded", flush=True)
+            continue
+        parts.append(score_part(queries[start:start + PART], rows))
+        save_scores(path, rows, parts[-1])
+        print(f"{name} {split}: part {start // PART + 1}/{-(-len(queries) // PART)} saved", flush=True)
+    return {method: torch.cat([part[method] for part in parts]) for method in parts[0]}
 
 
 def load_ensemble(names, split, candidate_rows):
@@ -215,16 +236,20 @@ def main():
         score = lambda split, queries, rows: load_ensemble(args.ensemble, split, rows)
     else:
         model = CrossEncoder(RERANKERS.get(args.reranker, args.reranker), num_labels=1, max_length=args.max_len)
-        name = Path(RERANKERS.get(args.reranker, args.reranker)).name.removeprefix("rerank_") + stage_tag
+        name = Path(RERANKERS.get(args.reranker, args.reranker)).name.removeprefix("rerank_")
+        name += "" if stage_tag in name else stage_tag  # a saved stage-3 checkpoint already carries the tag
         if args.train:
             name = (f"{args.reranker}_{args.query_form}_{args.loss}" + (f"_ep{args.epochs}" if args.epochs > 1 else "")
                     + stage_tag + ("_smoke" if args.smoke else ""))  # epochs in the name: never overwrite the 1-epoch run
+            for stale in (SCORES_DIR / "parts").glob(f"{name}__*"):  # parts scored by the model this run replaces
+                stale.unlink()
             fine_tune(model, train, candidates("train", train)[0], item_index, item_texts, args,
                       ROOT / "checkpoints" / f"rerank_{name}")
 
         def score(split, queries, rows):
-            scores = rerank_scores(model, queries, rows, item_texts, args.query_form, args.batch_size)
-            save_scores(name, split, rows, scores)
+            scores = resumable_scores(name, split, queries, rows, lambda part_queries, part_rows: rerank_scores(
+                model, part_queries, part_rows, item_texts, args.query_form, args.batch_size))
+            save_scores(SCORES_DIR / f"{name}_{split}.npz", rows, scores)
             return scores
 
     dev_rows, dev_first = candidates("dev", dev)

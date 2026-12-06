@@ -193,6 +193,13 @@ list-wise softmax loss with in-batch negatives (scale 20), warmup 10%.
   0.8 (0.6915 without): no gain. Dev has 2,000 queries, so counts are mostly 1-2; test (19,858) would give ~10x
   counts, but it cannot be checked offline and whether test also has one query per item is unknown. It would also
   be transductive (uses all test queries together, no labels).
+- **Review language (checked, ignored):** a language detector on the test reviews gives 98.9% English, 0.5% Spanish,
+  0.5% unsure, the rest scattered (27 too short to call). A stopword heuristic agrees and shows the same mix in
+  train_gold: ~0.5% Spanish reviews, 2.3% of queries with at least one, while only 22 of 50,000 catalog items look
+  Spanish. Queries cannot be dropped (every test query needs a prediction) and each affected query still has ~4
+  English reviews, so dropping or down-weighting these reviews is worth at most ~0.2 points (estimate, not
+  measured), inside the dev noise. Translating is ruled out (review text must not go to an external LLM). No
+  preprocessing.
 - **Cost:** per-review test reranking is 19,858 x 100 x 5 = 9.9M pairs, ~6.5 h on the L4 in fp32 (~400 pairs/s);
   inference now runs under fp16 autocast.
 - **Kaggle:** per-review BCE, logsumexp, w 0.5: **0.71608** (fused first stage 0.65605; dev gain +5.4 -> Kaggle
@@ -208,3 +215,48 @@ list-wise softmax loss with in-batch negatives (scale 20), warmup 10%.
 - **Why:** combine all stages with weights learned for Recall, instead of hand-tuned fusion.
 - **Caveat:** first-stage models were fine-tuned on the train queries, so train-query features are over-confident;
   fit on dev with cross-validation instead.
+
+## 10. Category tree (train queries carry a 4-level category path; items and test queries do not)
+- **Error analysis first (stage 2: per-review LambdaLoss, mean, w 0.5, Colab dev R@10 0.6890, 622 misses):** dev
+  recall by the query's category, and the category of the top wrong item in each miss (known only when that item
+  is a train_gold item: 330 of 622 misses). z = (category R@10 - overall) / standard error.
+
+  | Level-1 category | Queries | Stage-1 R@10 | Stage-2 R@10 | R@100 | Misses | z | Top wrong item same leaf / same level-1 |
+  |---|---|---|---|---|---|---|---|
+  | Kitchen & Dining | 1,171 | 0.670 | 0.710 | 0.945 | 340 | +1.5 | 74% / 96% |
+  | Home Décor Products | 304 | 0.684 | 0.711 | 0.924 | 88 | +0.8 | 67% / 93% |
+  | **Furniture** | 194 | 0.495 | **0.577** | **0.871** | 82 | **-3.4** | 78% / 96% |
+  | Bath | 130 | 0.631 | 0.654 | 0.946 | 45 | -0.9 | 77% / 92% |
+  | Storage & Organization | 57 | 0.421 | 0.579 | 0.895 | 24 | -1.8 | 80% / 100% |
+  | Vacuums & Floor Care | 56 | 0.643 | 0.714 | 0.946 | 16 | +0.4 | 73% / 100% |
+  | Bedding | 34 | 0.618 | 0.647 | 0.912 | 12 | -0.5 | 40% / 100% |
+  | Heating, Cooling & Air Quality | 31 | 0.516 | 0.710 | 1.000 | 9 | +0.2 | 100% / 100% |
+  | 5 smaller categories | 23 | 0.696 | 0.739 | 0.870 | 6 | +0.5 | 67% / 67% |
+
+  Level 2 (17 nodes with >= 30 queries): only Home Décor Accents differs beyond 2 standard errors (0.788, z +2.2);
+  Kitchen Storage & Organization (0.628, -1.9), Bedroom Furniture (0.583, -1.8) and Clothing & Closet Storage
+  (0.582, -1.7) are close.
+- **Findings:**
+  1. Misses are spread roughly in proportion to category size; Furniture is the only clearly weak level-1
+     category, and 30% of its misses (25 of 82) are golds outside the top-100, so part of it is a first-stage
+     limit no reranker can fix.
+  2. The reranker gains most where the first stage is weakest (Storage +0.158, Heating +0.194, Clothing & Closet
+     Storage +0.145, Small Appliances +0.118) and nothing on Home Décor Accents or Cookware.
+  3. **The confusions are within a category:** in 74% of the known misses the item that beats gold is in the same
+     leaf, in 95% the same level-1 category. A category match score cannot separate items of the same leaf, so
+     it can fix at most the ~5% of misses with a different level-1 category (~30 queries, ~1.5 points, an upper
+     bound that assumes all ten items above gold are pushed down). The lever is fine-grained discrimination inside
+     a category (variants, sizes, models): a stronger third-stage reranker, not category features.
+- **Structure (`src/category.py`):** leaf classifiers (TF-IDF 1-2 grams + logistic regression by SGD, 500 leaves).
+  Query side: trained on train queries' reviews. Item side: trained on train_gold items' text, those items scored
+  5-fold out-of-fold. Tree match at level l = sum over level-l nodes of P_query(node) * P_item(node); added to the
+  stage-2 mix as + gamma * z(match), over the stage-2 top-100.
+- **Classifier accuracy on dev (top-1):** query leaf 0.667 (top-10 0.947), level-1 0.852; item leaf 0.804, level-1
+  0.929.
+- **Result (rejected):** dev R@10 0.6890 without; best 0.6905 (level 3, gamma 0.1, +3 queries = noise); every
+  level falls from gamma 0.2 on (0.5: 0.659-0.668; 1.5: 0.519-0.532). As the error analysis predicted, the category
+  carries no information the rerankers lack: the confusions are inside a leaf, and a query classifier that misses
+  the leaf one time in three pushes golds down more often than it rescues them. No test run. A heavier category
+  model (graph / GNN over the tree) is dropped for the same reason: its ceiling is the ~5% cross-category misses.
+- **Code:** analysis script kept outside the repo (scratchpad `category_errors.py`);
+  `python3 src/category.py --scores minilm6_per-review_lambda`
