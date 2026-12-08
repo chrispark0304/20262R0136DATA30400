@@ -221,12 +221,35 @@ list-wise softmax loss with in-batch negatives (scale 20), warmup 10%.
   Kaggle 0.71840 (SageMaker run 0.6915 / 0.72011): GPU-level numeric differences, so report 0.718-0.720.
 - **Code:** `src/rerank.py --train --loss {bce,ranknet,lambda} --query-form {concat,per-review} [--test]`
 
-## 8. Feature-based learning-to-rank (LambdaMART) — planned
-- **Structure:** gradient-boosted trees (LightGBM lambdarank) over per-candidate features: BM25 / dense / reranker
-  scores and ranks, item text length, empty description, ...
-- **Why:** combine all stages with weights learned for Recall, instead of hand-tuned fusion.
-- **Caveat:** first-stage models were fine-tuned on the train queries, so train-query features are over-confident;
-  fit on dev with cross-validation instead.
+## 8. Learned fusion: logistic regression / LightGBM LambdaRank over stage scores (`src/learned_fusion.py`)
+- **Why:** the final score of 11 is hand-set (z(stage 2) + thresholded date and text bonuses, gamma / tau from a
+  grid). It can only add bonuses, never penalize, and cannot make the date count more when stage 2 is unsure.
+- **Structure:** one row per (query, fused top-100 candidate), label = gold. 12 features: fused z / rank, BM25 z,
+  dense z, stage-2 per-review mean z / max z / rank, date (v2) / 1-over-its-rank among memory candidates / has train
+  reviews, r2r mean / max (stage-2 top-50 only, as scored on test). Per-review features (std, min, 1-2 star x0.5
+  weighted mean, 1-2 star share) with `--per-review`, from `review_weights.py`'s saved per-review scores.
+  Models: logistic regression (standardized, missing = worst value) and LightGBM LambdaRank (300 trees, 15 leaves).
+- **Training data:** the dev simulation of 11 only, 5-fold by query. Train queries cannot be used: stage 1, stage 2
+  and r2r were trained on them, so their scores there are in-sample. Test: fit on all 2000 dev queries.
+- **Result (dev simulation, R@10 overall / seen / unseen, 5-fold out-of-fold):**
+
+  | Final score | Overall | Seen | Unseen |
+  |---|---|---|---|
+  | Stage 2 alone | 0.6906 | 0.6810 | 0.6970 |
+  | Hand-set bonuses (11, tuned on all of dev, optimistic) | 0.7278 | 0.7950 | 0.6830 |
+  | **Logistic regression** | **0.7550** | 0.8150 | **0.7150** |
+  | LightGBM LambdaRank | 0.7448 | 0.8090 | 0.7020 |
+
+  The gain is mostly on unseen queries (+3.2 over the hand-set score): logistic weights are has-train-reviews -1.80,
+  date +1.00, i.e. a train item whose reviews are far in time from the query is pushed DOWN, which frees top-10 slots
+  for golds without train reviews. The hand-set bonus could only push train items up (unseen lost 1.4 points).
+  Stage 1 still carries weight next to stage 2 (fused z +0.58, ce mean z +0.57). LightGBM is worse with 2000
+  queries; its gain goes half to the stage-2 rank. ~19% of test top-10 items change vs the 0.76835 submission.
+- **Caveats:** the dev simulation has 2 train reviews per item and 3-review seen queries; test has 5 and 5, so the
+  date and r2r features are sharper on test than the weights were fit for. Seen share 0.4 is an estimate.
+- **Kaggle:** logistic **0.79595** (+2.76 over the hand-set 0.76835; dev simulation +2.7). Best so far; run.sh.
+- **Code:** `python3 src/learned_fusion.py [--per-review] [--test]` (CPU, ~1 min; writes
+  `outputs/fusion_{logistic,lgbm}[+reviews].csv`).
 
 ## 10. Category tree (train queries carry a 4-level category path; items and test queries do not)
 - **Error analysis first (stage 2: per-review LambdaLoss, mean, w 0.5, Colab dev R@10 0.6890, 622 misses):** dev
@@ -284,7 +307,7 @@ list-wise softmax loss with in-batch negatives (scale 20), warmup 10%.
   with train reviews) = mean / max / mean-over-query-reviews-of-max of the review-pair logits.
 - **Date structure:** reviews of one product cluster in time (median span of a train query's 5 reviews 612 days vs
   2,502 for 5 random reviews), so date = -log(1 + days between the median dates of the query's and the candidate's
-  reviews). Text-free, so it also works when every review is generic. Rating gap was tested and carries nothing.
+  reviews) (v1; v2 below uses the nearest review). Text-free, so it also works when every review is generic. Rating gap was tested and carries nothing.
 - **Combination:** stage-2 mixed score (z) + gamma_date * max(0, date - tau_date) + gamma * max(0, text - tau), only for
   candidates that have train reviews; the thresholds keep weak matches from pulling train items over golds without
   memory. Picked on dev in that order (date first, then the text bonus on top), not jointly, to limit dev overfitting.
@@ -313,5 +336,20 @@ list-wise softmax loss with in-batch negatives (scale 20), warmup 10%.
   only combined; dev picks date gamma 0.5, then text mean of max, top-50, gamma 0.25: dev simulation 0.7240, +0.2 over
   date alone): **0.76472** (+0.17 over date alone, 11% of test top-10s changed). The two bonuses rescue mostly the
   same golds; date carries most of the train-item evidence.
+- **Date feature, v2 (nearest review):** same-item gaps are short but an item's own reviews span ~2 years, so a median
+  blurs them. Dev simulation, gold vs other memory candidates (928 seen queries with gold in the top-100): same item
+  median gap 148 days (74% within a year) vs 832 for top-100 candidates and 961 for random train items (26% / 22%);
+  so date is nearly independent of text similarity. Gold's rank among memory candidates by date alone, four forms:
+
+  | Date feature (days, smaller = closer) | Gold 1st | Top-3 | Top-10 | MRR |
+  |---|---|---|---|---|
+  | Median-to-median gap (v1) | 19.2% | 39.5% | 75.5% | 0.353 |
+  | Closest single review pair | 15.7% | 37.3% | 73.0% | 0.329 |
+  | **Mean over query reviews of the gap to the nearest memory review (v2)** | **21.4%** | **45.2%** | **78.9%** | **0.390** |
+  | Gap between the two date ranges (0 if they overlap) | 18.8% | 38.1% | 74.9% | 0.346 |
+
+  With v2 (same gamma 0.5 picked): date alone 0.7250 (v1 0.7220); text + date 0.7278 (v1 0.7240; text max, top-50,
+  gamma 0.25). Kaggle text + date v2: **0.76835** (+0.36 over v1, about the dev gain; ~10% of top-10 items changed).
+  Figure `outputs/analysis/date_gap.png` (cumulative share of gaps; gold's date rank among candidates).
 - **Code:** `python3 src/review_match.py --train --loss lambda [--test]` (writes `checkpoints/r2r_<name>`,
   `outputs/bonus_<parts>.csv`); `python3 src/review_match.py --model none --test` for the date bonus alone.

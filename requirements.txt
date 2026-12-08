@@ -7,3 +7,5 @@ huggingface-hub<1.0
 datasets==5.0.1
 accelerate==1.15.0
 torch==2.12.1
+lightgbm==4.7.0
+scikit-learn==1.6.0

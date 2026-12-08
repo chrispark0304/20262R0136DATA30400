@@ -2,8 +2,8 @@
 of those already has 5 other reviews in train_gold. A cross-encoder trained to tell whether two reviews are about the
 same product scores the query's reviews against a candidate's train reviews (its memory); strong matches get a bonus on
 top of the stage-2 ranking. A second, text-free feature: reviews of one product cluster in time (median span 612 days,
-5 random reviews 2,502), so date = -log(1 + days between the median dates of the query's and the candidate's
-reviews); it works on bland reviews too.
+5 random reviews 2,502), so date = -log(1 + mean over the query's reviews of the days to the candidate's nearest-dated
+review); it works on bland reviews too.
 
 Training (--train): every review of every train-split item is an anchor once; positive = another review of the same
 item, negatives = one review each of N other train items from the query's fused top-100 (random train items if too
@@ -103,14 +103,19 @@ def match_scores(model, queries, rows, memory, batch_size):
     return out
 
 
-def date_scores(queries, rows, memory, n_items):
-    """-> (queries, depth) -log(1 + days between median review dates), NaN where the candidate has no memory."""
-    median_day = lambda reviews: np.median([r["timestamp"] for r in reviews]) / 86400e3
-    item_day = np.full(n_items, np.nan)
-    for j, reviews in memory.items():
-        item_day[j] = median_day(reviews)
-    query_day = np.array([median_day(q["reviews"]) for q in queries])
-    return torch.from_numpy(-np.log1p(np.abs(query_day[:, None] - item_day[rows])))
+def date_scores(queries, rows, memory):
+    """-> (queries, depth) -log(1 + mean over query reviews of the days to the candidate's nearest-dated memory review),
+    NaN where the candidate has no memory. Beat the median-to-median gap on dev (gold top-1 among memory candidates
+    21.4% vs 19.2%, top-3 45.2% vs 39.5%)."""
+    days = lambda reviews: np.array([r["timestamp"] for r in reviews]) / 86400e3
+    item_days = {j: days(reviews) for j, reviews in memory.items()}
+    gap = np.full(rows.shape, np.nan)
+    for i, q in enumerate(queries):
+        query_days = days(q["reviews"])
+        for k, j in enumerate(rows[i]):
+            if j in item_days:
+                gap[i, k] = np.abs(query_days[:, None] - item_days[j][None]).min(1).mean()
+    return torch.from_numpy(-np.log1p(gap))
 
 
 def with_bonus(base, s, d, gamma, tau):
@@ -194,7 +199,7 @@ def main():
     base = zscore(stage2_scores.double())
     queries, seen, memory = simulate_dev(dev, train, item_index)
     s_all = {a: s.double() for a, s in score("dev_sim", queries, rows, memory).items()} if model else {}
-    s_date = date_scores(queries, rows, memory, len(item_ids)).double()
+    s_date = date_scores(queries, rows, memory).double()
     gold = torch.tensor([item_index[q["item_id"]] for q in dev])
     is_gold = torch.from_numpy(rows) == gold[:, None]
 
@@ -236,7 +241,7 @@ def main():
     if args.test and (best[1] is not None or best_date[3] > 0):
         rows, stage2_scores = candidates("test", test)
         memory = {item_index[q["item_id"]]: q["reviews"] for q in train_gold}
-        final = with_bonus(zscore(stage2_scores.double()), date_scores(test, rows, memory, len(item_ids)).double(),
+        final = with_bonus(zscore(stage2_scores.double()), date_scores(test, rows, memory).double(),
                            width, best_date[3], best_date[4])
         parts = ["date"] if best_date[3] > 0 else []
         if best[1] is not None:
