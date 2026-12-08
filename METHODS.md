@@ -200,13 +200,25 @@ list-wise softmax loss with in-batch negatives (scale 20), warmup 10%.
   English reviews, so dropping or down-weighting these reviews is worth at most ~0.2 points (estimate, not
   measured), inside the dev noise. Translating is ruled out (review text must not go to an external LLM). No
   preprocessing.
+- **Rank shift, stage 1 -> stage 2 (`src/rank_shift.py`, Colab dev scores of per-review LambdaLoss, mean, w 0.5):**
+  kept in the top-10 61.1%, lifted from 11-100 into the top-10 7.8%, dropped out of the top-10 3.1%, stuck at 11-100
+  21.2%, outside the fused top-100 6.7%. The stuck golds (4x the lifted ones, 3x the out-of-pool ones) are the main
+  loss. Golds starting at stage-1 ranks 51-100 (134): 36 reached the stage-2 top-30, 98 did not. Of 19 features
+  (Mann-Whitney, AUC = P(riser's value > stayer's)) only one passes p < 0.01: the gap between the gold's best single
+  review score and its 5-review mean (median 2.29 vs 1.58, AUC 0.68, p 0.002). Weaker hints: the longest review is
+  longer for risers (146 vs 94 words, p 0.02) and the item's feature text shorter (77 vs 126 words, p 0.03).
+  Ratings, helpful votes, verified share, review date span and the stage-1 gap show nothing. Reading: a deep gold
+  rises when one review names something specific; the stuck ones have 5 uniformly generic reviews, where a bigger
+  reranker has little to read and evidence must come from outside the text (see 11). From 31-100 into the top-10
+  only 26 golds rose, too few to separate.
 - **Cost:** per-review test reranking is 19,858 x 100 x 5 = 9.9M pairs, ~6.5 h on the L4 in fp32 (~400 pairs/s);
   inference now runs under fp16 autocast.
 - **Kaggle:** per-review BCE, logsumexp, w 0.5: **0.71608** (fused first stage 0.65605; dev gain +5.4 -> Kaggle
   +6.0, so the dev-picked w did not overfit). Per-review LambdaLoss, mean, w 0.5: **0.72011** (best so far, +0.4
   over BCE). Dev ranked them the other way (0.6915 < 0.6955); both gaps are inside the noise (~±1 point on dev
   2,000 queries, similar on Kaggle), so the two losses are tied, not ordered. Larger models (MiniLM-L12, 2 epochs,
-  electra-base, e5_ft init) pending.
+  electra-base, e5_ft init) pending. Reproduction: the LambdaLoss run retrained on a Colab L4 gives dev 0.6890 and
+  Kaggle 0.71840 (SageMaker run 0.6915 / 0.72011): GPU-level numeric differences, so report 0.718-0.720.
 - **Code:** `src/rerank.py --train --loss {bce,ranknet,lambda} --query-form {concat,per-review} [--test]`
 
 ## 8. Feature-based learning-to-rank (LambdaMART) — planned
@@ -260,3 +272,46 @@ list-wise softmax loss with in-batch negatives (scale 20), warmup 10%.
   model (graph / GNN over the tree) is dropped for the same reason: its ceiling is the ~5% cross-category misses.
 - **Code:** analysis script kept outside the repo (scratchpad `category_errors.py`);
   `python3 src/category.py --scores minilm6_per-review_lambda`
+
+## 11. Train reviews as item evidence: review-to-review cross-encoder and review dates
+- **Why:** about 45% of correct test hits are train_gold items (5), each with 5 other reviews of the same product in
+  train_gold. No test review is a copy of a train review (0 exact matches of 15+ words), so the evidence has to be
+  similarity. kNN with e5 query-to-query similarity (9) was weak because e5 was trained query-to-item.
+- **Text structure (`src/review_match.py`):** a cross-encoder (start: ms-marco MiniLM-L6) trained on review pairs:
+  every review of each of the 18k train-split items is an anchor; positive = another review of the same item;
+  negatives = one review each of 3 other train items from the query's fused top-100 (the items it must separate at
+  test time; random train items if too few). LambdaLoss over lists of 4, 1 epoch. Feature for a (query, candidate
+  with train reviews) = mean / max / mean-over-query-reviews-of-max of the review-pair logits.
+- **Date structure:** reviews of one product cluster in time (median span of a train query's 5 reviews 612 days vs
+  2,502 for 5 random reviews), so date = -log(1 + days between the median dates of the query's and the candidate's
+  reviews). Text-free, so it also works when every review is generic. Rating gap was tested and carries nothing.
+- **Combination:** stage-2 mixed score (z) + gamma_date * max(0, date - tau_date) + gamma * max(0, text - tau), only for
+  candidates that have train reviews; the thresholds keep weak matches from pulling train items over golds without
+  memory. Picked on dev in that order (date first, then the text bonus on top), not jointly, to limit dev overfitting.
+- **Dev simulation (as 9):** half of dev ("seen") keeps 3 reviews as the query and its gold item gets the other 2 as
+  memory; the other half ("unseen") keeps 5 and its gold has none; train items' memory is cut to 2 random reviews so
+  the gold is not outnumbered. Overall = 0.4 seen + 0.6 unseen. Pessimistic for test, where both sides have 5 reviews
+  (25 pairs instead of 6, and a steadier median date). Caveat: train items' memory reviews were seen in training,
+  the simulated golds' were not; on test both were.
+- **Result (dev simulation, R@10 overall / seen / unseen; stage 2 alone 0.6906 / 0.6810 / 0.6970; 45.6% of the
+  top-100 candidates have train reviews, ~43 per query):**
+
+  | Bonus | Gold ranked first among memory candidates (random 2.6%) | Overall | Seen | Unseen |
+  |---|---|---|---|---|
+  | Text, mean of max, top-50, gamma 0.5 | 26.1% (mean 26.5%, max 22.8%) | 0.7022 (+1.2) | 0.7310 | 0.6830 |
+  | **Date, gamma 0.5, all top-100** | 19.2% (generic-review third 18.7%, specific third 23.5%) | **0.7220 (+3.1)** | 0.7850 | 0.6800 |
+
+  Date beats text although it ranks the gold first less often: its signal does not fade on generic reviews, which
+  are exactly the stuck queries (7, rank shift). Unseen golds lose 1.4-1.7 points (memory items pushed over them);
+  the seen gain outweighs it at a 0.4 share. Text and date are different evidence; the combination is pending.
+  Gold median date gap 149 days vs 832 for the other memory candidates. Text: gold mean logit -5.74 vs -6.42, a small
+  margin; the text bonus was picked from 180 settings, so +1.2 is optimistic.
+- **Kaggle:** date bonus alone on the Colab stage-2 run: **0.76301** (stage 2 alone 0.71840, +4.5; best so far). The
+  test gain is larger than the dev simulation's +3.1, as expected from 5-vs-5 reviews and the larger seen share of
+  real test hits (~45%). Text bonus alone (mean of max, top-50, gamma 0.5): **0.73950** (+2.1; dev simulation +1.2).
+  Date is worth twice the text bonus on test as on dev. Text + date (no retraining: the date feature is not learned,
+  only combined; dev picks date gamma 0.5, then text mean of max, top-50, gamma 0.25: dev simulation 0.7240, +0.2 over
+  date alone): **0.76472** (+0.17 over date alone, 11% of test top-10s changed). The two bonuses rescue mostly the
+  same golds; date carries most of the train-item evidence.
+- **Code:** `python3 src/review_match.py --train --loss lambda [--test]` (writes `checkpoints/r2r_<name>`,
+  `outputs/bonus_<parts>.csv`); `python3 src/review_match.py --model none --test` for the date bonus alone.
