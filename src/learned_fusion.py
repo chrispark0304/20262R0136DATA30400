@@ -11,9 +11,13 @@ Features (z = within the query's 100 candidates):
         the 5 reviews, min z, 1-2 star x0.5 weighted mean z, the query's share of 1-2 star reviews
     date: date_scores, 1 / its rank among the candidates with train reviews, has train reviews
     text: r2r mean / max, stage-2 top-50 only (as scored on test)
-Test: fit on the whole dev simulation, writes outputs/fusion_<model>[+reviews].csv.
+    stage 3 (--stage3 RUN [--stage3-depth D]): that rerank.py run's per-review mean / max z over its candidates
+        (the fusion's top-D, NaN below), so a weak stage-3 model gets a small weight instead of replacing the ranking
+Writes the scores as outputs/scores/fusion_<model><suffix>_{dev,test}.npz (fused order; dev = 5-fold out-of-fold), the
+input ranking of a third stage (rerank.py --rerank-on fusion_logistic --rerank-on-method fusion --rerank-on-w 1.0).
+Test: fit on the whole dev simulation, writes outputs/fusion_<model><suffix>.csv.
 
-Usage: python3 src/learned_fusion.py [--per-review] [--test]    # CPU, minutes
+Usage: python3 src/learned_fusion.py [--per-review] [--stage3 RUN [--stage3-depth D]] [--test]    # CPU, minutes
 """
 import argparse
 import warnings
@@ -49,9 +53,9 @@ def lookup(idx, scores, rows):
     return np.where(found, np.take_along_axis(np.take_along_axis(scores, order, 1), pos, 1), np.nan)
 
 
-def features(split, queries, seen_queries, memory, r2r, per_review):
+def features(split, queries, seen_queries, memory, r2r, per_review, stage3=None, stage3_depth=None):
     """queries: full (stage 1/2, ratings); seen_queries: what date and text see (the dev simulation keeps 3 reviews
-    for seen queries). -> rows (Q, D) in stage-2 order, feature names, X (Q, D, F)"""
+    for seen queries). -> rows (Q, D) in stage-2 order, feature names, X (Q, D, F), pos (each row's fused rank - 1)"""
     rows, _ = load_candidates(split, queries, "fused", DEPTH, (STAGE2, METHOD, W))
     cand = np.load(OUT_DIR / "candidates" / f"{split}.npz")
     fused_rows = cand["fused_idx"][:, :DEPTH]
@@ -83,7 +87,20 @@ def features(split, queries, seen_queries, memory, r2r, per_review):
     for a in ("mean", "max"):
         f[f"r2r {a}"] = np.full(rows.shape, np.nan)
         f[f"r2r {a}"][:, :TEXT_DEPTH] = r2r[a][:, :TEXT_DEPTH]
-    return rows, list(f), np.stack([np.broadcast_to(v, rows.shape) for v in f.values()], -1)
+    if stage3:
+        saved = np.load(SCORES_DIR / f"{stage3}_{split}.npz")
+        rows3 = saved["candidate_rows"][:, :stage3_depth]  # the fusion's top-D, best first
+        for method in ("per-review mean", "per-review max"):
+            f[f"stage 3 {method.split()[-1]} z"] = lookup(rows3, z(saved[method][:, :stage3_depth].astype(np.float64)), rows)
+    return rows, list(f), np.stack([np.broadcast_to(v, rows.shape) for v in f.values()], -1), pos
+
+
+def save_fusion(path, rows, pos, scores):
+    """stage-2-order rows / scores -> fused order, as rerank.load_candidates expects"""
+    fused_rows, fused_scores = np.empty_like(rows), np.empty_like(scores)
+    np.put_along_axis(fused_rows, pos, rows, 1)
+    np.put_along_axis(fused_scores, pos, scores, 1)
+    np.savez(path, candidate_rows=fused_rows, fusion=fused_scores)
 
 
 def fit_logistic(X, y):
@@ -109,6 +126,8 @@ MODELS = {"logistic": fit_logistic, "lgbm": fit_lgbm}
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--per-review", action="store_true", help="add per-review features (review_weights.py scores)")
+    parser.add_argument("--stage3", metavar="RUN", help="add a rerank.py run's scores (outputs/scores/RUN_{dev,test}.npz)")
+    parser.add_argument("--stage3-depth", type=int, help="use its scores for the fusion's top-D only (default: all)")
     parser.add_argument("--test", action="store_true")
     args = parser.parse_args()
 
@@ -117,10 +136,14 @@ def main():
     item_ids = [item["item_id"] for item in catalog]
     item_index = {item_id: j for j, item_id in enumerate(item_ids)}
     per_review = args.per_review
+    stage3 = (args.stage3, args.stage3_depth)
+    suffix = ("+reviews" if per_review else "") + (f"+{args.stage3}" if args.stage3 else "") + (
+        f"@{args.stage3_depth}" if args.stage3 and args.stage3_depth else "")
 
     queries, seen, memory = simulate_dev(dev, train, item_index)
     seen = seen.numpy()
-    rows, names, X = features("dev", dev, queries, memory, np.load(SCORES_DIR / f"{R2R}_dev_sim.npz"), per_review)
+    rows, names, X, pos = features("dev", dev, queries, memory, np.load(SCORES_DIR / f"{R2R}_dev_sim.npz"), per_review,
+                                   *stage3)
     y = rows == np.array([item_index[q["item_id"]] for q in dev])[:, None]
 
     def recall(scores):
@@ -135,6 +158,7 @@ def main():
         for fit_idx, eval_idx in folds:
             out_of_fold[eval_idx] = fit(X[fit_idx], y[fit_idx])[0](X[eval_idx])
         print(f"  {name:<26} {'%.4f / %.4f / %.4f' % recall(out_of_fold)}  (5-fold)", flush=True)
+        save_fusion(SCORES_DIR / f"fusion_{name}{suffix}_dev.npz", rows, pos, out_of_fold)
         weights = fit(X, y)[1]
         label = "coefficient (standardized)" if name == "logistic" else "gain share"
         print(f"    {label}: " + ", ".join(f"{n} {w:+.2f}" if name == "logistic" else f"{n} {w:.1%}"
@@ -142,10 +166,13 @@ def main():
 
     if args.test:
         memory = {item_index[q["item_id"]]: q["reviews"] for q in train_gold}
-        test_rows, _, X_test = features("test", test, test, memory, np.load(SCORES_DIR / f"{R2R}_test.npz"), per_review)
+        test_rows, _, X_test, test_pos = features("test", test, test, memory, np.load(SCORES_DIR / f"{R2R}_test.npz"),
+                                                  per_review, *stage3)
         for name, fit in MODELS.items():
-            scores = torch.from_numpy(fit(X, y)[0](X_test))
-            write_submission(test, ranked_ids(scores, test_rows, item_ids), item_ids, OUT_DIR / f"fusion_{name}{'+reviews' if per_review else ''}.csv")
+            scores = fit(X, y)[0](X_test)
+            save_fusion(SCORES_DIR / f"fusion_{name}{suffix}_test.npz", test_rows, test_pos, scores)
+            write_submission(test, ranked_ids(torch.from_numpy(scores), test_rows, item_ids), item_ids,
+                             OUT_DIR / f"fusion_{name}{suffix}.csv")
 
 
 if __name__ == "__main__":

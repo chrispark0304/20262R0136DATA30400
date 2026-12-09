@@ -21,6 +21,9 @@ with the first stage as on dev), and the new model's scores mix with that stage-
 from the first-stage top-depth (train has no stage-2 scores), the hardest part of the pool:
     python3 src/rerank.py --reranker electra --train --loss lambda --query-form per-review --depth 30 \
         --rerank-on minilm6_per-review_lambda --test
+On the learned fusion (src/learned_fusion.py saves outputs/scores/fusion_logistic_{dev,test}.npz), see stage3_bge.sh:
+    python3 src/rerank.py --reranker bge --train --loss lambda --query-form per-review --depth 50 --negatives 7 \
+        --rerank-on fusion_logistic --rerank-on-method fusion --rerank-on-w 1.0 --test
 Every model run saves its dev (and test) scores to outputs/scores/<name>_<split>.npz.
 Scoring runs in parts of 1,000 queries saved to outputs/scores/parts/ as they finish; if the runtime drops,
 rerun with the saved checkpoint (--reranker checkpoints/rerank_<name>, same other flags) and finished parts are reused.
@@ -42,6 +45,7 @@ RERANKERS = {
     "minilm6": "cross-encoder/ms-marco-MiniLM-L6-v2",
     "minilm12": "cross-encoder/ms-marco-MiniLM-L12-v2",
     "electra": "cross-encoder/ms-marco-electra-base",
+    "bge": "BAAI/bge-reranker-base",  # XLM-R base; MIT; trained on MS MARCO, NQ, HotpotQA, NLI + zh/multilingual, no Amazon
     "e5": str(ROOT / "checkpoints" / "dense_e5_ft"),  # our fine-tuned bi-encoder + a new scoring head
 }
 LOSSES = {"bce": BinaryCrossEntropyLoss, "ranknet": RankNetLoss, "lambda": LambdaLoss}
