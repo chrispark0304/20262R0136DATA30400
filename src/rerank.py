@@ -89,15 +89,19 @@ def predict(model, pairs, batch_size):
         return model.predict(pairs, batch_size=batch_size, activation_fn=torch.nn.Identity(), show_progress_bar=True)
 
 
-def rerank_scores(model, queries, candidate_rows, item_texts, query_form, batch_size):
-    """-> {method: (queries, depth) scores}"""
-    pairs = [(text, item_texts[j]) for q, row in zip(queries, candidate_rows) for j in row
-             for text in query_texts(q, query_form)]
-    scores = torch.from_numpy(predict(model, pairs, batch_size)).view(*candidate_rows.shape, -1)
-    if query_form == "concat":
-        return {"concat": scores[..., 0]}
-    return {"per-review mean": scores.mean(dim=-1), "per-review max": scores.max(dim=-1).values,
-            "per-review logsumexp": scores.logsumexp(dim=-1)}
+def rerank_scores(model, queries, candidate_rows, item_texts, query_form, batch_size, need):
+    """-> {method: (queries, depth) scores}, NaN where need (bool, same shape) is False"""
+    q_idx, c_idx = np.nonzero(need)
+    texts = [query_texts(q, query_form) for q in queries]
+    pairs = [(text, item_texts[candidate_rows[i, c]]) for i, c in zip(q_idx, c_idx) for text in texts[i]]
+    scores = torch.from_numpy(predict(model, pairs, batch_size)).view(len(q_idx), -1) if pairs else torch.zeros(0, 1)
+    methods = {"concat": scores[:, 0]} if query_form == "concat" else {
+        "per-review mean": scores.mean(dim=-1), "per-review max": scores.max(dim=-1).values,
+        "per-review logsumexp": scores.logsumexp(dim=-1)}
+    out = {method: torch.full(candidate_rows.shape, float("nan")) for method in methods}
+    for method, values in methods.items():
+        out[method][q_idx, c_idx] = values.float()
+    return out
 
 
 def zscore(scores):
@@ -112,9 +116,31 @@ def save_scores(path, candidate_rows, scores):
     temporary.replace(path)
 
 
+def lookup(idx, scores, rows):
+    """score of each candidate in another ranked list: idx/scores (Q, L), rows (Q, D) -> (Q, D), NaN if absent"""
+    order = np.argsort(idx, 1)
+    sorted_idx = np.take_along_axis(idx, order, 1)
+    pos = np.stack([np.searchsorted(a, r) for a, r in zip(sorted_idx, rows)]).clip(max=idx.shape[1] - 1)
+    found = np.take_along_axis(sorted_idx, pos, 1) == rows
+    return np.where(found, np.take_along_axis(np.take_along_axis(scores, order, 1), pos, 1), np.nan)
+
+
+def saved_pool_scores(name, split, candidate_rows):
+    """METHODS 17: a "<split>_pool" run reuses this model's scores of the same (query, item) pairs from its "<split>"
+    run -> {method: (Q, D) scores, NaN where not saved}, or None"""
+    path = SCORES_DIR / f"{name}_{split.removesuffix('_pool')}.npz"
+    if not split.endswith("_pool") or not path.exists():
+        return None
+    saved = np.load(path)
+    print(f"{name} {split}: reusing the scores in {path.name}", flush=True)
+    return {m: lookup(saved["candidate_rows"], saved[m], candidate_rows) for m in saved.files if m != "candidate_rows"}
+
+
 def resumable_scores(name, split, queries, candidate_rows, score_part):
-    """score_part(queries, rows) -> {method: scores}, run on PART queries at a time; each finished part is saved to
-    outputs/scores/parts/ and reused by a rerun of the same model (a --train run deletes that model's old parts)."""
+    """score_part(queries, rows, need) -> {method: scores} for the pairs where need is True, run on PART queries at a
+    time; each finished part is saved to outputs/scores/parts/ and reused by a rerun of the same model (a --train run
+    deletes that model's old parts). Pairs scored in a saved plain-pool run are taken from it (saved_pool_scores)."""
+    known = saved_pool_scores(name, split, candidate_rows)
     parts = []
     for start in range(0, len(queries), PART):
         path, rows = SCORES_DIR / "parts" / f"{name}__{split}__{start}.npz", candidate_rows[start:start + PART]
@@ -122,7 +148,14 @@ def resumable_scores(name, split, queries, candidate_rows, score_part):
             parts.append({method: torch.from_numpy(saved[method]) for method in saved.files if method != "candidate_rows"})
             print(f"{name} {split}: part {start // PART + 1} loaded", flush=True)
             continue
-        parts.append(score_part(queries[start:start + PART], rows))
+        if known is None:
+            parts.append(score_part(queries[start:start + PART], rows, np.ones(rows.shape, bool)))
+        else:
+            old = {m: torch.from_numpy(s[start:start + PART]).float() for m, s in known.items()}
+            need = next(iter(old.values())).isnan()  # NaN = not saved (or, for r2r, an item without memory)
+            print(f"{name} {split}: part {start // PART + 1}: scoring {need.float().mean():.1%} of the pairs", flush=True)
+            new = score_part(queries[start:start + PART], rows, need.numpy())
+            parts.append({m: torch.where(need, v, old[m]) for m, v in new.items()})
         save_scores(path, rows, parts[-1])
         print(f"{name} {split}: part {start // PART + 1}/{-(-len(queries) // PART)} saved", flush=True)
     return {method: torch.cat([part[method] for part in parts]) for method in parts[0]}
@@ -210,6 +243,7 @@ def main():
     parser.add_argument("--epochs", type=int, default=1)
     parser.add_argument("--lr", type=float, default=2e-5)
     parser.add_argument("--test", action="store_true", help="rerank test with the best dev setting, write a CSV")
+    parser.add_argument("--dev-candidates", default="dev", help="dev_pool: src/pool.py's candidates (METHODS 17)")
     parser.add_argument("--test-candidates", default="test",
                         help="outputs/candidates/<name>.npz used for test, e.g. test_knn (written by src/knn.py)")
     parser.add_argument("--ensemble", nargs="+", metavar="NAME",
@@ -251,17 +285,17 @@ def main():
                       ROOT / "checkpoints" / f"rerank_{name}")
 
         def score(split, queries, rows):
-            scores = resumable_scores(name, split, queries, rows, lambda part_queries, part_rows: rerank_scores(
-                model, part_queries, part_rows, item_texts, args.query_form, args.batch_size))
+            scores = resumable_scores(name, split, queries, rows, lambda part_queries, part_rows, need: rerank_scores(
+                model, part_queries, part_rows, item_texts, args.query_form, args.batch_size, need))
             save_scores(SCORES_DIR / f"{name}_{split}.npz", rows, scores)
             return scores
 
-    dev_rows, dev_first = candidates("dev", dev)
+    dev_rows, dev_first = candidates(args.dev_candidates, dev)
     first_stage = [[item_ids[j] for j in row] for row in dev_rows]
     print(f"input ranking ({args.rerank_on or args.first_stage}) R@{TOP_K} {recall_at_k(first_stage, dev):.4f}  "
           f"R@{args.depth} (ceiling) {recall_at_k(first_stage, dev, k=args.depth):.4f}", flush=True)
     best = (-1.0, None, None)
-    for method, scores in score("dev", dev, dev_rows).items():
+    for method, scores in score(args.dev_candidates, dev, dev_rows).items():
         line = []
         for w in WEIGHTS:  # w 0 = first stage alone, w 1 = cross-encoder alone
             r10 = recall_at_k(ranked_ids((1 - w) * zscore(dev_first) + w * zscore(scores), dev_rows, item_ids), dev)

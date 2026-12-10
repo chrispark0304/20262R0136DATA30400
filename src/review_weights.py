@@ -32,7 +32,7 @@ def review_scores(model, run, split, queries, rows, texts, batch_size):
     path = SCORES_DIR / f"{run}_reviews_{split}.npz"
     if path.exists() and np.array_equal((saved := np.load(path))["candidate_rows"], rows):
         return torch.from_numpy(saved["raw"])
-    scores = resumable_scores(f"{run}_reviews", split, queries, rows, lambda part_queries, part_rows: {"raw": torch.from_numpy(
+    scores = resumable_scores(f"{run}_reviews", split, queries, rows, lambda part_queries, part_rows, _need: {"raw": torch.from_numpy(
         predict(model(), review_pairs(part_queries, part_rows, texts), batch_size)).view(*part_rows.shape, -1)})
     save_scores(path, rows, scores)
     return scores["raw"]

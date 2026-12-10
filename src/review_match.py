@@ -84,12 +84,12 @@ def fine_tune(model, train, candidate_rows, item_index, args, output_dir):
     print(f"saved {output_dir}", flush=True)
 
 
-def match_scores(model, queries, rows, memory, batch_size):
-    """-> {aggregate: (queries, depth) scores}, NaN where the candidate has no memory."""
+def match_scores(model, queries, rows, memory, batch_size, need):
+    """-> {aggregate: (queries, depth) scores}, NaN where the candidate has no memory or need (bool) is False."""
     pairs, blocks = [], []
     for qi, (q, row) in enumerate(zip(queries, rows)):
         for c, j in enumerate(row.tolist()):
-            if j in memory:
+            if j in memory and need[qi, c]:
                 pairs += [(r["text"], m["text"]) for m in memory[j] for r in q["reviews"]]
                 blocks.append((qi, c, len(memory[j]), len(q["reviews"])))
     logits = torch.from_numpy(predict(model, pairs, batch_size)) if pairs else torch.zeros(0)
@@ -157,23 +157,26 @@ def main():
     parser.add_argument("--batch-size", type=int, default=256, help="pairs per prediction batch")
     parser.add_argument("--max-len", type=int, default=512)
     parser.add_argument("--test", action="store_true")
+    parser.add_argument("--pool", action="store_true", help="src/pool.py's candidates, all of them (METHODS 17)")
+    parser.add_argument("--test-depth", type=int, help="score test's stage-2 top-d (default: the dev pick)")
     parser.add_argument("--smoke", action="store_true")
     args = parser.parse_args()
+    pool = "_pool" if args.pool else ""
 
     set_seed()
     catalog, train_gold, test = load_all()
     train, dev = split_dev(train_gold)
     item_ids = [item["item_id"] for item in catalog]
     item_index = {item_id: j for j, item_id in enumerate(item_ids)}
-    width = 100
+    width = np.load(OUT_DIR / "candidates" / "dev_pool.npz")["fused_idx"].shape[1] if args.pool else 100
     if args.smoke:
         train, dev, test, width = train[:64], dev[:40], test[:8], 20
         train_gold = train + dev
         candidates = lambda split, queries: random_candidates(queries, item_index, width)
     else:
         stage2 = (args.stage2, args.stage2_method, args.stage2_w)
-        candidates = lambda split, queries: load_candidates(split, queries, "fused", width,
-                                                            None if split == "train" else stage2)
+        candidates = lambda split, queries: load_candidates(split + ("" if split == "train" else pool), queries, "fused",
+                                                            width, None if split == "train" else stage2)
     depths = sorted({min(d, width) for d in DEPTHS})
 
     if args.model == "none" and args.train:
@@ -189,8 +192,9 @@ def main():
         fine_tune(model, train, candidates("train", train)[0], item_index, args, ROOT / "checkpoints" / f"r2r_{name}")
 
     def score(split, queries, rows, memory):
-        scores = resumable_scores(f"r2r_{name}", split, queries, rows, lambda part_queries, part_rows: match_scores(
-            model, part_queries, part_rows, memory, args.batch_size))
+        split += pool
+        scores = resumable_scores(f"r2r_{name}", split, queries, rows, lambda part_queries, part_rows, need: match_scores(
+            model, part_queries, part_rows, memory, args.batch_size, need))
         save_scores(SCORES_DIR / f"r2r_{name}_{split}.npz", rows, scores)
         return scores
 
@@ -238,18 +242,21 @@ def main():
     print(f"best on dev simulation: date gamma {best_date[3]} tau {best_date[4]:.2f}; text {best[1]}, top-{best[2]}, "
           f"gamma {best[3]}, tau {best[4]:.2f}; overall R@{TOP_K} {best[0]:.4f}", flush=True)
 
-    if args.test and (best[1] is not None or best_date[3] > 0):
+    if args.test and (best[1] is not None or best_date[3] > 0 or args.test_depth):
         rows, stage2_scores = candidates("test", test)
         memory = {item_index[q["item_id"]]: q["reviews"] for q in train_gold}
         final = with_bonus(zscore(stage2_scores.double()), date_scores(test, rows, memory).double(),
                            width, best_date[3], best_date[4])
         parts = ["date"] if best_date[3] > 0 else []
+        if best[1] is not None or args.test_depth:  # --test-depth: scores saved for learned_fusion.py either way
+            d = args.test_depth or best[2]
+            test_scores = score("test", test, rows[:, :d], memory)  # only the top-d needed
         if best[1] is not None:
             s = torch.full(rows.shape, float("nan"), dtype=torch.float64)
-            s[:, :best[2]] = score("test", test, rows[:, :best[2]], memory)[best[1]].double()  # only the top-d needed
-            final = with_bonus(final, s, best[2], best[3], best[4])
+            s[:, :d] = test_scores[best[1]].double()
+            final = with_bonus(final, s, min(d, best[2]), best[3], best[4])
             parts.insert(0, f"r2r_{name}")
-        write_submission(test, ranked_ids(final, rows, item_ids), item_ids, OUT_DIR / f"bonus_{'+'.join(parts)}.csv")
+        write_submission(test, ranked_ids(final, rows, item_ids), item_ids, OUT_DIR / f"bonus_{'+'.join(parts)}{pool}.csv")
 
 
 if __name__ == "__main__":

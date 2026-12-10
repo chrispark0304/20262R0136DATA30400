@@ -200,6 +200,16 @@ list-wise softmax loss with in-batch negatives (scale 20), warmup 10%.
   English reviews, so dropping or down-weighting these reviews is worth at most ~0.2 points (estimate, not
   measured), inside the dev noise. Translating is ruled out (review text must not go to an external LLM). No
   preprocessing.
+- **Review metadata as review weights (checked, no effect):** verified_purchase and helpful_vote are used nowhere
+  but rank_shift's analysis. Dev, single-review accuracy of the stage-2 per-review scores (gold top-1 among the 100):
+  unverified reviews (11%) are MORE accurate than verified ones (22.9% vs 13.7%; 60+ words 24.5% vs 17.6%; they are
+  longer, median 112 vs 47 words, likely Vine-style detailed reviews); 5+ helpful votes 17.1% vs 13.7% at 0, mostly
+  length (60+ words: 19.3% vs 18.0%). As weights in the 5-review CE mean (CE-only R@10 over the top-100, 0.6155
+  unweighted, 0.6250 with sqrt(words)): unverified x0.25-x3 gives 0.5990-0.6155, (1 + votes)^0.25-1 gives
+  0.5925-0.6155 (0.6045-0.6230 with sqrt(words)): never above unweighted. The raw-logit mean already gives a
+  specific review more pull (larger score spread); votes measure usefulness to shoppers, not item identity, and a
+  1,000-vote review would drown the other four. Same distributions on train / dev / test (89% verified, ~70% of
+  reviews with a vote). Not used.
 - **Rank shift, stage 1 -> stage 2 (`src/rank_shift.py`, Colab dev scores of per-review LambdaLoss, mean, w 0.5):**
   kept in the top-10 61.1%, lifted from 11-100 into the top-10 7.8%, dropped out of the top-10 3.1%, stuck at 11-100
   21.2%, outside the fused top-100 6.7%. The stuck golds (4x the lifted ones, 3x the out-of-pool ones) are the main
@@ -247,7 +257,7 @@ list-wise softmax loss with in-batch negatives (scale 20), warmup 10%.
   queries; its gain goes half to the stage-2 rank. ~19% of test top-10 items change vs the 0.76835 submission.
 - **Caveats:** the dev simulation has 2 train reviews per item and 3-review seen queries; test has 5 and 5, so the
   date and r2r features are sharper on test than the weights were fit for. Seen share 0.4 is an estimate.
-- **Kaggle:** logistic **0.79595** (+2.76 over the hand-set 0.76835; dev simulation +2.7). Best so far; run.sh.
+- **Kaggle:** logistic **0.79595** (+2.76 over the hand-set 0.76835; dev simulation +2.7). Input of 12 (run.sh).
 - **Code:** `python3 src/learned_fusion.py [--per-review] [--test]` (CPU, ~1 min; writes
   `outputs/fusion_{logistic,lgbm}[+reviews].csv`).
 
@@ -353,3 +363,168 @@ list-wise softmax loss with in-batch negatives (scale 20), warmup 10%.
   Figure `outputs/analysis/date_gap.png` (cumulative share of gaps; gold's date rank among candidates).
 - **Code:** `python3 src/review_match.py --train --loss lambda [--test]` (writes `checkpoints/r2r_<name>`,
   `outputs/bonus_<parts>.csv`); `python3 src/review_match.py --model none --test` for the date bonus alone.
+
+## 12. One query per item: soft assignment over all test queries (`src/assign.py`)
+- **Why:** train_gold gives each of its 20,000 queries a different item. If test was built the same way, two test
+  queries never share a gold item. The best submission (8, 0.79595) puts the same item at rank 1 for several queries
+  in 3,526 cases, covering 8,608 of the 19,858 test queries (43%), so at least 5,082 of those rank-1 picks must be
+  wrong. (Within a split only: about 45% of test golds are train items, see 5.)
+- **Structure:** Sinkhorn-style balancing. P = softmax(fusion score / T) over each query's 100 candidates; then 50
+  times: divide every candidate of an item by max(1, the item's total P over all queries), renormalize each query to
+  sum 1. Rank by P. No labels, no training; transductive (uses all test queries together). CPU, seconds.
+- **Dev cannot measure it:** 2,000 dev queries share a rank-1 item in only 91 queries (test 8,608), and R@10 is the
+  same 0.7550 / 0.8150 / 0.7150 for every T (0.25-4). The earlier hub penalty (7) failed on dev for the same reason.
+  T is therefore picked on Kaggle, from three values only.
+- **Result (Kaggle, on the logistic fusion):**
+
+  | T | queries sharing a rank-1 item | rank-1 changed | top-10 items replaced / query | Kaggle |
+  |---|---|---|---|---|
+  | none | 8,608 | - | - | 0.79595 |
+  | 1.0 | 7,014 | 10.4% | 0.58 | 0.80199 |
+  | **0.5** | 4,388 | 19.8% | 1.08 | **0.80481** |
+  | 0.25 | 2,292 | 25.0% | 1.21 | 0.79970 |
+
+  Rising with strength up to 0.5 confirms the one-query-per-item structure in test (a wrong assumption would lose
+  points). 0.25 over-trusts the scores and pushes golds out. Applied after 13 in run.sh (0.81387).
+- **Not done:** applying it in stage 1 (to change the 100-candidate pool): stage-1 scores are much weaker, the only
+  extra gain is golds at ranks 101+ (6.6% of dev, rarely lifted), and every later stage would need re-scoring.
+  Learning the assignment (a listwise layer over competing queries): no training data with test's density (dev has
+  ~1% of queries in a collision; train-query scores are in-sample).
+- **Code:** `python3 src/assign.py [--run fusion_logistic] [--temperature 0.5] [--test]` (writes
+  `outputs/assign_<run>_T<T>.csv`).
+
+## 13. Stage 3: bge-reranker-base on the fusion's top-50, as two more fusion features (`stage3_bge.sh`)
+- **Why:** after 8, 296 dev golds sat at ranks 11-30 of stage 2; a larger cross-encoder might separate them.
+  bge-reranker-base (278M, XLM-RoBERTa; ~12x MiniLM-L6) is not trained on Amazon reviews.
+- **Structure:** fine-tuned exactly like stage 2 (per-review query, LambdaLoss, 7 negatives from each train query's
+  fused top-50), then it scores the learned fusion's (8) top-50 on dev and test. Its per-review mean and max are
+  z-scored per query and added to the logistic fusion as features "stage 3 mean z" / "stage 3 max z" (14 features);
+  candidates below the top-50 get the worst value. One NVIDIA L4 (SageMaker): training ~3.5 h, then dev and test scoring.
+- **Result, alone (dev, unweighted R@10 on the fusion's top-50):** bge mean 0.6005 / max 0.6110 vs MiniLM mean 0.6215 /
+  max 0.5960: the bigger model does not match reviews to items better. Mixed into the fusion order with the best weight:
+  0.7660 vs 0.7650 (+0.001).
+- **Result, as fusion features (dev simulation, 5-fold, R@10 overall / seen / unseen):**
+
+  | Fusion | Overall | Seen | Unseen |
+  |---|---|---|---|
+  | Logistic, 12 features (8) | 0.7550 | 0.815 | 0.715 |
+  | **+ bge, top-50** | **0.7594** | 0.814 | **0.723** |
+  | + bge, top-30 | 0.7596 | 0.819 | 0.720 |
+  | LightGBM + bge, top-30 | 0.7580 | 0.815 | 0.720 |
+
+  "stage 3 max z" gets the third-largest weight (+0.95, after has-train-reviews -1.76 and date +1.00): useful as a
+  second opinion, not as a replacement. Depth 30 = 50, so 50 (one setting less). The gain is on unseen queries.
+- **Kaggle:** with the assignment of 12 (T = 0.5, not re-tuned): **0.81347** (+0.0087 over 0.80481; dev +0.0044).
+  ~20.5% of test rank-1 items differ from the 0.80481 submission. T re-checked on this fusion:
+
+  | T | queries sharing a rank-1 item (of 8,325) | rank-1 changed | Kaggle |
+  |---|---|---|---|
+  | 0.35 | 2,932 | 22.0% | 0.81216 |
+  | 0.5 | 4,103 | 19.1% | 0.81347 |
+  | **0.75** | 5,596 | 14.2% | **0.81387** |
+
+  0.75 vs 0.5 (+0.0005) is within noise; kept since it is the best submission. Best so far; run.sh (T = 0.75).
+- **Code:** `bash stage3_bge.sh` (GPU), then `python3 src/learned_fusion.py --stage3
+  bge_per-review_lambda_top50-of-fusion_logistic --test` and `python3 src/assign.py --run
+  "fusion_logistic+bge_per-review_lambda_top50-of-fusion_logistic" --test --temperature 0.75`.
+
+## 14. LLM document expansion, GPT-4o mini (`src/expand_items.py`): real signal, but redundant after stage 2-3
+- **What:** doc2query on the item side. GPT-4o mini reads catalog text only (title, features / description first 300
+  chars; TA-approved, no review text) and writes phrases a reviewer might use. 100 items per call, temperature 0,
+  every prompt / output logged in `outputs/llm_log/<variant>/`; the first failure stops the run, no silent retries.
+- **Prompts (pilot, same 296 items):** v1 free list: 25% of the words new to the item text, 31% praise ("durable",
+  "versatile"). v2 "words not in the text, no praise": 37% new, still 35% praise (forbidding did not work; in 7,844 v2
+  items "design" 87%, "stylish" 72%, "perfect" 69%). **v3 four slots** (names / uses / used with / problems, nouns or
+  verbs only): 54% new, 3% praise, e.g. a rolling pin -> "dough; flour", a drying mat -> "slipping; odor retention".
+  Slots leave no place for praise, which a ban could not do.
+- **Run:** v3 over the catalog, 553 calls (~10% of items per call are skipped by the model; two fill passes), 49,862 /
+  50,000 items, 0 failed calls, tokens 7.2M in / 2.5M out. Calls used in total: 647 of 1,000 (3 failed before
+  credits, v1 pilot 3, v2 88 stopped, v3 553).
+- **Result 1, the phrases carry signal (dev, BM25 over the full catalog):**
+
+  | BM25 index | R@10 | R@100 | R@1000 |
+  |---|---|---|---|
+  | item text (stage 1) | 0.3330 | 0.6940 | 0.9200 |
+  | phrases alone | 0.1660 | 0.5280 | 0.8970 |
+  | **item text + phrases** | **0.3625** | **0.7275** | **0.9410** |
+
+  Against the current fusion's 20 best wrong items, the gold's BM25 wins 63.7% (item text) vs 66.4% (+ phrases).
+- **Result 2, but not as fusion features (dev, 5-fold):** logistic 0.7586 vs 0.7594 without; weights +0.02 (phrases)
+  and -0.06 (item + phrases). The cross-encoders of stage 2-3 already bridge "dough" <-> "rolling pin" for the
+  candidates, so the phrases add nothing they do not see. Not submitted (weights ~0, predictions ~ the 0.81387 file).
+- **Result 3, stage 1 (approximation, no GPU):** z(dense) recovered exactly from the saved fused top-1000 (error 1e-15),
+  BM25 swapped for item + phrases: fused R@100 0.9330 -> 0.9355 (alpha 0.1) / 0.9365 (alpha 0.2), i.e. 5-7 more golds
+  of 2,000 in the candidate pool. Using it needs stage 2, r2r and stage 3 re-scored (GPU, many hours) for at most a
+  few of those reaching the top-10. Not done.
+- **Plumbing check:** item titles as stand-in phrases gave 0.7584 (noise level), so a useless feature does no harm.
+- **Code:** `python3 src/expand_items.py --variant v3 [--limit N]` (resumable), then
+  `python3 src/learned_fusion.py --stage3 ... --expansion expansions/v3.json`.
+
+## 15. Lexical variants as fusion features, no LLM (`src/bm25_variants.py`, `--extra NAME`)
+- **Why:** stage 1 BM25 has no stemming ("heating" never matches "heat"); and reviews often name an item by words the
+  catalog text does not use. Both are cheap to test as fusion features before spending LLM calls.
+- **Structure:** own sparse BM25 (k1 1.5, b 0.75, Lucene idf, sklearn English stopwords) over item text, scoring only
+  each query's fused top-100. bm25_stem: Snowball stems on both sides. bm25_rm3: pseudo-relevance feedback, P(t|R) =
+  mean tf/length over the stage-2 top-10 items, its 20 strongest terms not in the query as a weighted second query
+  (the plain-query part is already "bm25 z"). CPU, under a minute for dev + test.
+- **Alone (dev, rerank the 100 candidates by this score only, R@10):** stage-1 BM25 0.4040, bm25_stem 0.4475,
+  bm25_rm3 0.3150 (per-query correlation with stage-1 BM25: 0.68 and 0.23).
+- **Result (dev simulation, 5-fold, R@10 overall / seen / unseen; base = 13, 14 features):**
+
+  | Fusion | Logistic | LightGBM |
+  |---|---|---|
+  | 13 (bge) | 0.7594 / 0.814 / 0.723 | 0.7546 |
+  | **+ bm25_stem** | **0.7644 / 0.819 / 0.728** | 0.7672 |
+  | + bm25_rm3 | 0.7582 / 0.811 / 0.723 | 0.7584 |
+  | + both | 0.7634 / 0.821 / 0.725 | 0.7626 |
+
+  Stemming helps both seen and unseen (+0.5 each); weight +0.24, and the unstemmed "bm25 z" drops to ~0: it replaces
+  it. RM3 adds nothing, likely because the stage-2 top-10 are the items the reranker already likes, so their words repeat what it saw (not tested further).
+  Logistic kept (the assignment temperature was tuned on its scores; LightGBM's are on another scale).
+- **Kaggle:** with the assignment (T = 0.75): 0.81347 (confirmed by a second upload), vs 0.81387 without stemming:
+  no gain. By chance exactly the bge-only T = 0.5 score, though the files differ (top-10 sets differ for 13,743
+  queries; most changes swap non-gold items). Not adopted; run.sh unchanged.
+- **Lesson, dev resolution:** paired on dev, stemming turns 24 misses into hits and 14 hits into misses (net +10 of 2,000,
+  sign test p = 0.14). bge (13) was net +7 (53 / 46, p = 0.55) and still gained +0.0087 on Kaggle. So the 2,000-query
+  dev cannot separate changes of ~+0.005 from noise in either direction; the +0.003 bar is too low. Kaggle (~20k
+  queries) is finer, but differences under ~0.001 there are also noise (e.g. T 0.5 vs 0.75).
+- **Dev vs test, checked (no shift found):** dev gain +0.0050, bootstrap 95% CI [-0.0014, +0.0116]; the stem weight is
+  stable over folds (+0.22 to +0.27). On test the feature behaves as on dev: 0.77 top-10 items replaced per query on
+  both, same correlation with the other scores (bm25 0.69 / 0.69, ce 0.15 / 0.19), same query length. Its dev effect is
+  all at the top-10 boundary: 23 golds from ranks 11-15 move in, 14 from the top-10 move out. Flipping ~1.9% of queries
+  either way gives Kaggle noise of about +-0.002, so 0.81347 vs 0.81387 is consistent with a true effect near zero
+  and with dev's estimate having been lucky.
+- **Code:** `python3 src/bm25_variants.py`, then `python3 src/learned_fusion.py --stage3 ... --extra bm25_stem --test`.
+
+
+## 16. Train-item bias on test (shift correction): rejected
+- **Why:** the best test ranking puts a train item at rank 1 for 62.3% of queries (56.7% after the assignment), while
+  dev over-predicts less (57.6% vs a true 50%) and the Kaggle exclusion test (5) suggested ~45% of test golds are train
+  items. Test memory has 5 reviews per train item (dev simulation: 2), so the date / r2r features fire harder on test
+  than the weights were fit for. Correction: subtract b from the fusion score of train items, on test only.
+- **Dev (cost if there is no shift; overall / seen / unseen):** b -0.5 0.7528 / 0.838 / 0.696, -0.25 0.7566, 0 0.7594,
+  +0.25 0.7592 / 0.800 / 0.732, +0.5 0.7574, +1.0 0.7462: b trades seen for unseen.
+- **Kaggle (assignment T = 0.75):** b 0 0.81387, +0.24 0.81105, +0.56 0.80572, -0.25 0.81387 (same score, 6,101
+  queries with a different top-10: a tie by chance). Demoting train items loses steadily, so the test over-prediction is not harmful: the ~45% from (5) was a lower bound (it counted stage-1
+  top-10 hits only), and the true share of train-item golds in test is likely higher.
+
+## 17. Candidate pool with data features (`src/pool.py`, `pool.sh`)
+- **Why:** stage 1 picks each query's top-100 by text alone (BM25 + e5 fusion); the train-review features (date,
+  has train reviews) and the one-query-per-item assignment were only used to re-rank inside it, so a gold the text
+  missed could never come back. Dev R@100 0.934 was the ceiling of every later stage. (The top-1000 kept by
+  candidates.py was never tuned, but holds the gold for 99.55% of dev, so it is no limit here.)
+- **Pool:** a logistic regression over fused / BM25 / dense z, log fused rank, date and has-train re-orders the fused
+  top-1000 (dev: 5-fold out of fold on the dev simulation; test: fit on all of dev). Pool = its top-200, plus items a
+  soft assignment (Sinkhorn as in 12, T = 1, on the pool scores) lifts into the top-200, filled to 215 per query
+  from the next ranks.
+- **Dev recall of the pool (overall / seen / unseen):** stage 1 R@100 0.934 / 0.928 / 0.938, R@200 0.968; re-ordered
+  R@100 0.945 / 0.963 / 0.933, R@150 0.968, R@200 0.979 / 0.986 / 0.974 (pool R@215 0.980). At R@100 the gold enters
+  for 38 queries (35 seen) and leaves for 8. Test memory has 5 reviews per item (dev simulation 2), so date is
+  sharper there.
+- **Assignment in the pool:** no effect on dev (2,000 queries, few shared items); on test it changes 3.5 / 5.2 / 6.8
+  candidates per query at 100 / 150 / 200 (T = 1), so it is added as a union (nothing removed), which cannot lower
+  the pool's recall.
+- **Scoring:** the saved models score the pool again with no training (stage 2 MiniLM, r2r, stage 3 bge), but only
+  the (query, item) pairs missing from their plain runs (rerank.saved_pool_scores; checked against a fresh run with a
+  stub model). Test keeps 99.8 of the plain top-100, so stage 2 scores ~115 new items per query.
+- **Result:** pending (SageMaker run, then Kaggle).

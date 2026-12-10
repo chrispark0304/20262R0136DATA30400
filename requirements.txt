@@ -9,3 +9,5 @@ accelerate==1.15.0
 torch==2.12.1
 lightgbm==4.7.0
 scikit-learn==1.6.0
+openai==3.66.0  # src/expand_items.py only (run.sh reads the committed expansions/)
+nltk==3.9.1  # src/bm25_variants.py (Snowball stemmer)
