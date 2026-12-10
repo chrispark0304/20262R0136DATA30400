@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Reproduces the best Kaggle submission (per-review MiniLM-L6 cross-encoder, LambdaLoss, review-date and
 # review-to-review features on train items, combined by a logistic regression fit on dev; stage 3 bge-reranker-base on
-# its top-50 added as two more features; then a soft one-query-per-item assignment over all test queries: Kaggle 0.81387).
+# its top-50 added as two more features; then a soft one-query-per-item assignment over all test queries: Kaggle 0.81387;
+# then pool.sh re-runs it on a 215-candidate pool re-ordered with the review-date features: Kaggle 0.81518).
 # Data must be in data/ (see README.md). GPU needed (tested on an NVIDIA L4); every step fixes seed 42.
 set -euo pipefail
 cd "$(dirname "$0")"
@@ -20,5 +21,6 @@ python3 src/learned_fusion.py --stage3 bge_per-review_lambda_top50-of-fusion_log
 python3 src/assign.py --run "fusion_logistic+bge_per-review_lambda_top50-of-fusion_logistic" --test --temperature 0.75
                                                          # one query per item (Sinkhorn, CPU)
 
-cp "outputs/assign_fusion_logistic+bge_per-review_lambda_top50-of-fusion_logistic_T0.75.csv" outputs/2025320061_final.csv
+bash pool.sh                                             # METHODS 17: same models on a date-aware 215-candidate pool
+cp "outputs/assign_fusion_logistic+bge_per-review_lambda_top50-of-fusion_logistic_T0.75_pool.csv" outputs/2025320061_final.csv
 echo "final submission: outputs/2025320061_final.csv"

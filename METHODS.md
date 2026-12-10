@@ -527,4 +527,29 @@ list-wise softmax loss with in-batch negatives (scale 20), warmup 10%.
 - **Scoring:** the saved models score the pool again with no training (stage 2 MiniLM, r2r, stage 3 bge), but only
   the (query, item) pairs missing from their plain runs (rerank.saved_pool_scores; checked against a fresh run with a
   stub model). Test keeps 99.8 of the plain top-100, so stage 2 scores ~115 new items per query.
-- **Result:** pending (SageMaker run, then Kaggle).
+- **Stage 2 alone on the pool (rerank.py CSV, a check of the reused + new scores):** dev R@10 0.6940 (plain dev
+  queries, unweighted; per-review mean, w 0.5 as before); Kaggle 0.72132 vs 0.72011 on the plain top-100 (#07).
+  Text alone barely moves: the new candidates are the ones the text ranked low; date / r2r come in at the fusion.
+- **Fusion without stage 3 (12 features, logistic 5-fold, overall / seen / unseen):** plain top-100 0.7550 / 0.815 /
+  0.715; pool 215 0.7478 / 0.833 / 0.691 (lgbm 0.7474). Seen gains, unseen loses more: for an unseen query the
+  added candidates are train items pulled in by a chance date match, pure distractors (has train reviews -1.54).
+  Kaggle (same setting as 13, no stage 3, no assignment): 0.79504 vs 0.79595, a tie within noise (dev said -0.007):
+  test (5 memory reviews, more train-item golds) gains back on seen what dev loses on unseen.
+- **Result (14 features + assignment T 0.75):** dev 0.7560 / 0.834 / 0.704 (plain 0.7594 / 0.814 / 0.723);
+  Kaggle **0.81518** vs 0.81387 (+0.0013, within noise but the best so far; in run.sh via pool.sh). Seen gains what
+  unseen loses on dev; on test (5 memory reviews, more train-item golds) the balance tips slightly positive.
+
+## 18. Where the errors are, and cheap hypotheses (dev, CPU; scripts in the session scratchpad, not adopted yet)
+- **Error split (final dev fusion):** 70% of the weighted loss is unseen queries (0.166 vs 0.074). Unseen: gold at
+  ranks 11-50 for 18.3% (ordering problem); seen: gold outside the top-100 for 7.2% (pool problem, see 17).
+- **Seen/unseen gate is the lever:** an oracle that knows whether the gold is a train-memory item (seen) and keeps
+  only that group lifts dev R@10 0.7594 -> 0.8290 (seen 0.886, unseen 0.791). A query-level classifier from the fused
+  scores (best date, best r2r, train share of the top-10, best train vs best non-train score) reaches AUC 0.837 and a
+  mixture P(seen) P(item | seen) + P(unseen) P(item | unseen) only 0.7664: the gain depends on a sharper detector.
+- **Date alone cannot detect seen queries on test:** the best date match among the top-300 memory candidates has the
+  same distribution on test (5 query x 5 memory reviews) as on a no-twin null (dev queries vs train memory, same
+  sizes): reviews of one item spread too widely (median span 612 days). Date helps only next to text.
+- **Cheap features, each within dev noise (logistic, + one feature):** query context (date - query best +0.004,
+  has-train x query best date +0.004), store name in the reviews (P(gold | named) 0.090 vs 0.009; +0.004),
+  per-review z-normalized CE mean (+0.003), date likelihood ratio over the background review-date density (bw 90 d,
+  +0.006), store-level date (none). All together: logistic 0.7626, LightGBM 0.7676 (+0.008).
