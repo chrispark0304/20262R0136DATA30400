@@ -103,11 +103,12 @@ def features(split, queries, seen_queries, memory, r2r, per_review, stage3=None,
     for a in ("mean", "max"):
         f[f"r2r {a}"] = np.full(rows.shape, np.nan)
         f[f"r2r {a}"][:, :TEXT_DEPTH] = r2r[a][:, :TEXT_DEPTH]
-    if stage3:
-        saved = np.load(SCORES_DIR / f"{stage3}_{split}.npz")
+    for n, run in enumerate(stage3 or []):  # the first run keeps the feature names of the 14-feature fusion
+        saved = np.load(SCORES_DIR / f"{run}_{split}.npz")
         rows3 = saved["candidate_rows"][:, :stage3_depth]  # the fusion's top-D, best first
-        for method in ("per-review mean", "per-review max"):
-            f[f"stage 3 {method.split()[-1]} z"] = lookup(rows3, z(saved[method][:, :stage3_depth].astype(np.float64)), rows)
+        for method in [m for m in ("per-review mean", "per-review max", "concat") if m in saved.files]:
+            name = f"stage 3 {method.split()[-1]} z" if n == 0 else f"{run.split('_')[0]} {method.split()[-1]} z"
+            f[name] = lookup(rows3, z(saved[method][:, :stage3_depth].astype(np.float64)), rows)
     for name, retriever in (expansion or {}).items():  # full queries, like stage 1
         f[name] = z(candidate_bm25(retriever, queries, rows).astype(np.float64))
     for name in extra:
@@ -147,7 +148,8 @@ MODELS = {"logistic": fit_logistic, "lgbm": fit_lgbm}
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--per-review", action="store_true", help="add per-review features (review_weights.py scores)")
-    parser.add_argument("--stage3", metavar="RUN", help="add a rerank.py run's scores (outputs/scores/RUN_{dev,test}.npz)")
+    parser.add_argument("--stage3", action="append", metavar="RUN",
+                        help="add a rerank.py run's scores (outputs/scores/RUN_{dev,test}.npz); repeat for more runs")
     parser.add_argument("--stage3-depth", type=int, help="use its scores for the fusion's top-D only (default: all)")
     parser.add_argument("--expansion", metavar="FILE", help="add BM25 over LLM item phrases (expand_items.py output)")
     parser.add_argument("--extra", action="append", default=[], metavar="NAME", help="add bm25_variants.py scores")
@@ -163,7 +165,7 @@ def main():
     item_index = {item_id: j for j, item_id in enumerate(item_ids)}
     per_review = args.per_review
     stage3 = (args.stage3, args.stage3_depth)
-    suffix = ("+reviews" if per_review else "") + (f"+{args.stage3}" if args.stage3 else "") + (
+    suffix = ("+reviews" if per_review else "") + "".join(f"+{run}" for run in args.stage3 or []) + (
         f"@{args.stage3_depth}" if args.stage3 and args.stage3_depth else "") + (
         f"+exp-{Path(args.expansion).stem}" if args.expansion else "") + "".join(f"+{name}" for name in args.extra)
 

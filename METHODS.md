@@ -394,6 +394,9 @@ list-wise softmax loss with in-batch negatives (scale 20), warmup 10%.
   `outputs/assign_<run>_T<T>.csv`).
 
 ## 13. Stage 3: bge-reranker-base on the fusion's top-50, as two more fusion features (`stage3_bge.sh`)
+- **Withdrawn (2026-12-11):** the TA ruled that only checkpoints whose public documentation names their training
+  data may be used; the bge-reranker-base card says only "multilingual pair data", so it is removed from run.sh
+  and pool.sh. Submissions 17-23 and 26 used it and are not eligible as final.
 - **Why:** after 8, 296 dev golds sat at ranks 11-30 of stage 2; a larger cross-encoder might separate them.
   bge-reranker-base (278M, XLM-RoBERTa; ~12x MiniLM-L6) is not trained on Amazon reviews.
 - **Structure:** fine-tuned exactly like stage 2 (per-review query, LambdaLoss, 7 negatives from each train query's
@@ -553,3 +556,30 @@ list-wise softmax loss with in-batch negatives (scale 20), warmup 10%.
   has-train x query best date +0.004), store name in the reviews (P(gold | named) 0.090 vs 0.009; +0.004),
   per-review z-normalized CE mean (+0.003), date likelihood ratio over the background review-date density (bw 90 d,
   +0.006), store-level date (none). All together: logistic 0.7626, LightGBM 0.7676 (+0.008).
+
+## 19. Seen detection from the whole train memory (`src/seen_detect.py`): negative
+- **Idea:** a seen test query has a twin train query (same item, other reviews). Each query review retrieves its 10
+  nearest train reviews (e5-base-v2 zero-shot), one vote per review per item; twins should concentrate the votes. The
+  top-5 voted items get a full review x review r2r matrix (1:1 matching, top-3 pairs, max, mean).
+- **Null vs test (same sizes, 5 query x 5 memory reviews):** dev queries against the train-split memory have no twin
+  by construction; test against all train_gold is a mix. Every statistic separates test from the null barely: AUC
+  0.50-0.55 (best: r2r 1:1 match gap best-2nd 0.551); share of test above the null's 95th percentile 4-11% (5% by
+  chance). With roughly 45% train-item golds, that bounds a detector built on them at AUC ~0.6.
+- **Dev simulation:** the gold is the top-voted item for only 12.0% of seen queries (in the top 5: 24.8%), and the
+  vote counts give AUC 0.30 (below chance) because seen queries keep 3 reviews and unseen 5: the simulation leaks
+  seen-ness through review counts, so the dev gate classifier (AUC 0.837, 18) is optimistic.
+- **Reading:** reviews of one item are not much closer to each other than to the best of 100,000 other reviews, so
+  the oracle gate gain (+0.07, 18) is not reachable from review similarity; date and r2r help as local tie-breakers
+  among candidates the text already found, not as detectors.
+
+## 20. Stage 3 again: a long-context cross-encoder over the 5 reviews together (`stage3_modernbert.sh`)
+- **Why:** on the same 50 candidates, bge-base alone (278M) ranks no better than MiniLM-L6 alone (22M): R@10 0.617 vs
+  0.622, nDCG@10 0.441 vs 0.439, so a bigger per-review cross-encoder is not the lever. The bi-encoder gained ~9 points
+  from reading the 5 reviews joined (2: 0.630 vs 0.537 split), but the joined cross-encoder (5) lost, because 76% of
+  joined pairs exceed 512 tokens (median 700, p90 1,337; ModernBERT tokenizer, 2,000 test queries).
+- **Model:** answerdotai/ModernBERT-base: masked language modeling only, 2T tokens of English web, code and papers,
+  8,192-token context (model card and arXiv 2412.13663); no retrieval or QA training in the checkpoint.
+- **Setting:** joined query + item text up to 1,536 tokens (5.8% of pairs cut), LambdaLoss, 7 negatives from each
+  train query's fused top-30, 2 epochs, lr 3e-5; scores the pool fusion's top-30 (beyond 30, bge lifted 3% of golds
+  at input ranks 31-50 and none below 50 into the top-10).
+- **Result:** pending.
