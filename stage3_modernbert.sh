@@ -20,6 +20,6 @@ rm -rf checkpoints/rerank_modernbert_concat_lambda_smoke
 python3 src/rerank.py --reranker modernbert --train --loss lambda --query-form concat --depth 30 --negatives 7 \
     --max-len 1536 --train-batch 8 --epochs 2 --lr 3e-5 \
     --rerank-on fusion_logistic --rerank-on-method fusion --rerank-on-w 1.0 --dev-candidates dev_pool
-python3 src/learned_fusion.py --pool --stage3 modernbert_concat_lambda_ep2_top30-of-fusion_logistic
-                                                         # dev only: compare with the 12-feature pool fusion (0.7478)
+python3 src/learned_fusion.py --pool --context --stage3 modernbert_concat_lambda_ep2_top30-of-fusion_logistic
+                                                         # dev only: compare with pool.sh's --context fusion
 echo "modernbert dev done: outputs/scores/modernbert_concat_lambda_ep2_top30-of-fusion_logistic_dev_pool.npz"

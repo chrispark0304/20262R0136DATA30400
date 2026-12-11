@@ -17,5 +17,5 @@ python3 src/review_match.py --train --loss lambda --test  # + review-date and re
 python3 src/learned_fusion.py --test                     # logistic fusion of all stage scores (CPU), outputs/fusion_logistic.csv
 bash pool.sh                                             # METHODS 17: same models on a date-aware 215-candidate pool,
                                                          # then the one-query-per-item assignment (Sinkhorn, CPU)
-cp outputs/assign_fusion_logistic_T0.75_pool.csv outputs/2025320061_final.csv
+cp "outputs/assign_fusion_logistic+context_T0.75_pool.csv" outputs/2025320061_final.csv
 echo "final submission: outputs/2025320061_final.csv"

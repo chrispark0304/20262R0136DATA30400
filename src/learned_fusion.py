@@ -10,6 +10,8 @@ Features (z = within the query's 100 candidates):
     per review (--per-review; needs outputs/scores/<stage2>_reviews_<split>.npz from review_weights.py): std over
         the 5 reviews, min z, 1-2 star x0.5 weighted mean z, the query's share of 1-2 star reviews
     date: date_scores, 1 / its rank among the candidates with train reviews, has train reviews
+    context (METHODS 21): date minus the query's best date, has train reviews x the query's best date, the item's
+        store named in the reviews, date likelihood ratio (train-review date density vs all review dates, 90-day bandwidth)
     text: r2r mean / max, stage-2 top-50 only (as scored on test)
     stage 3 (--stage3 RUN [--stage3-depth D]): that rerank.py run's per-review mean / max z over its candidates
         (the fusion's top-D, NaN below), so a weak stage-3 model gets a small weight instead of replacing the ranking
@@ -20,7 +22,7 @@ input ranking of a third stage (rerank.py --rerank-on fusion_logistic --rerank-o
 Test: fit on the whole dev simulation, writes outputs/fusion_<model><suffix>.csv.
 
 Usage: python3 src/learned_fusion.py [--per-review] [--stage3 RUN [--stage3-depth D]] [--expansion expansions/v1.json]
-       [--extra bm25_stem] [--test]    # CPU, minutes
+       [--extra bm25_stem] [--context] [--test]    # CPU, minutes
 """
 import argparse
 import json
@@ -43,6 +45,8 @@ from rerank import SCORES_DIR, load_candidates, lookup, ranked_ids
 from review_match import SEEN_SHARE, date_scores, simulate_dev
 
 STAGE2, METHOD, W = "minilm6_per-review_lambda", "per-review mean", 0.5
+DATE_BW, BACKGROUND_BW = 90, 60  # days: the likelihood ratio's item and background bandwidths
+GENERIC_STORES = {"", "generic", "unknown", "na", "n a", "none", "amazon basics", "amazonbasics"}
 R2R, TEXT_DEPTH, DEPTH = "r2r_minilm6_lambda", 50, 100
 warnings.filterwarnings("ignore", "Mean of empty slice")
 warnings.filterwarnings("ignore", "Degrees of freedom")
@@ -67,7 +71,41 @@ def candidate_bm25(retriever, queries, rows, chunk=1024):
                                               rows[i:i + chunk], 1) for i in range(0, len(queries), chunk)])
 
 
-def features(split, queries, seen_queries, memory, r2r, per_review, stage3=None, stage3_depth=None, expansion=None, extra=()):
+days = lambda reviews: np.array([r["timestamp"] for r in reviews]) / 86400e3
+words = lambda text: re.sub(r"[^a-z0-9]+", " ", (text or "").lower()).strip()
+
+
+def context_inputs(catalog, train_gold, test):
+    """store names, and the density of all review dates (dates only, no text) smoothed over BACKGROUND_BW days"""
+    stamps = np.concatenate([days(q["reviews"]) for q in train_gold + test])
+    start = stamps.min() - 400
+    counts = np.bincount((stamps - start).astype(int), minlength=int(stamps.max() - start) + 400).astype(float)
+    kernel = np.exp(-0.5 * (np.arange(-4 * BACKGROUND_BW, 4 * BACKGROUND_BW + 1) / BACKGROUND_BW) ** 2)
+    density = np.convolve(counts, kernel / kernel.sum(), "same") / counts.sum()
+    return [words(item["store"]) for item in catalog], (start, density.clip(1e-9))
+
+
+def context_features(queries, seen_queries, rows, memory, date, context):
+    stores, (start, background) = context
+    best = np.nanmax(np.where(np.isnan(date), -np.inf, date), 1, keepdims=True)  # the query's best date match
+    named, ratio = np.zeros(rows.shape), np.full(rows.shape, np.nan)
+    item_days = {j: days(reviews) for j, reviews in memory.items()}
+    for i, (q, seen_q) in enumerate(zip(queries, seen_queries)):
+        text = f" {words(' '.join(r['text'] for r in q['reviews']))} "
+        query_days = days(seen_q["reviews"])
+        base = background[np.clip((query_days - start).astype(int), 0, len(background) - 1)]
+        for k, j in enumerate(rows[i]):
+            named[i, k] = len(stores[j]) >= 3 and stores[j] not in GENERIC_STORES and f" {stores[j]} " in text
+            if j in item_days:
+                t = item_days[j]
+                dens = np.exp(-0.5 * ((query_days[:, None] - t[None]) / DATE_BW) ** 2).sum(1) / (len(t) * DATE_BW * np.sqrt(2 * np.pi))
+                ratio[i, k] = np.mean(np.log(dens + 1e-6 * base) - np.log(base))
+    return {"date - query best": date - best, "has train x query best": np.where(np.isnan(date), 0.0, best),
+            "store named": named, "date ratio": ratio}
+
+
+def features(split, queries, seen_queries, memory, r2r, per_review, stage3=None, stage3_depth=None, expansion=None, extra=(),
+             context=None):
     """queries: full (stage 1/2, ratings); seen_queries: what date and text see (the dev simulation keeps 3 reviews
     for seen queries). -> rows (Q, D) in stage-2 order, feature names, X (Q, D, F), pos (each row's fused rank - 1).
     A "<split>_pool" candidates file (src/pool.py) is used whole."""
@@ -98,6 +136,8 @@ def features(split, queries, seen_queries, memory, r2r, per_review, stage3=None,
     rank = np.argsort(np.argsort(-np.nan_to_num(date, nan=-np.inf), 1), 1) + 1.0
     f |= {"date": date, "date 1/rank": np.where(np.isnan(date), np.nan, 1 / rank),
           "has train reviews": (~np.isnan(date)).astype(float)}
+    if context:
+        f |= context_features(queries, seen_queries, rows, memory, date, context)
     width = r2r["candidate_rows"].shape[1]
     assert np.array_equal(r2r["candidate_rows"], rows[:, :width]) and width >= TEXT_DEPTH
     for a in ("mean", "max"):
@@ -154,6 +194,7 @@ def main():
     parser.add_argument("--expansion", metavar="FILE", help="add BM25 over LLM item phrases (expand_items.py output)")
     parser.add_argument("--extra", action="append", default=[], metavar="NAME", help="add bm25_variants.py scores")
     parser.add_argument("--pool", action="store_true", help="src/pool.py's candidates (METHODS 17)")
+    parser.add_argument("--context", action="store_true", help="add the 4 context features (METHODS 21)")
     parser.add_argument("--test", action="store_true")
     args = parser.parse_args()
     pool = "_pool" if args.pool else ""
@@ -165,14 +206,15 @@ def main():
     item_index = {item_id: j for j, item_id in enumerate(item_ids)}
     per_review = args.per_review
     stage3 = (args.stage3, args.stage3_depth)
-    suffix = ("+reviews" if per_review else "") + "".join(f"+{run}" for run in args.stage3 or []) + (
+    context = context_inputs(catalog, train_gold, test) if args.context else None
+    suffix = ("+context" if context else "") + ("+reviews" if per_review else "") + "".join(f"+{run}" for run in args.stage3 or []) + (
         f"@{args.stage3_depth}" if args.stage3 and args.stage3_depth else "") + (
         f"+exp-{Path(args.expansion).stem}" if args.expansion else "") + "".join(f"+{name}" for name in args.extra)
 
     queries, seen, memory = simulate_dev(dev, train, item_index)
     seen = seen.numpy()
     rows, names, X, pos = features("dev" + pool, dev, queries, memory, np.load(SCORES_DIR / f"{R2R}_dev_sim{pool}.npz"), per_review,
-                                   *stage3, expansion, args.extra)
+                                   *stage3, expansion, args.extra, context)
     y = rows == np.array([item_index[q["item_id"]] for q in dev])[:, None]
 
     def recall(scores):
@@ -196,7 +238,7 @@ def main():
     if args.test:
         memory = {item_index[q["item_id"]]: q["reviews"] for q in train_gold}
         test_rows, _, X_test, test_pos = features("test" + pool, test, test, memory, np.load(SCORES_DIR / f"{R2R}_test{pool}.npz"),
-                                                  per_review, *stage3, expansion, args.extra)
+                                                  per_review, *stage3, expansion, args.extra, context)
         for name, fit in MODELS.items():
             scores = fit(X, y)[0](X_test)
             save_fusion(SCORES_DIR / f"fusion_{name}{suffix}_test{pool}.npz", test_rows, test_pos, scores)

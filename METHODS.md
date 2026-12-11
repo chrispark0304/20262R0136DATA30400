@@ -583,3 +583,15 @@ list-wise softmax loss with in-batch negatives (scale 20), warmup 10%.
   train query's fused top-30, 2 epochs, lr 3e-5; scores the pool fusion's top-30 (beyond 30, bge lifted 3% of golds
   at input ranks 31-50 and none below 50 into the top-10).
 - **Result:** pending.
+
+## 21. Context features in the learned fusion (`learned_fusion.py --context`)
+- **Why:** golds at fusion ranks 11-30 (11% of dev) are mostly ranked top-10 by at least one single feature (79%), so
+  the combination, not the evidence, is missing; golds at 31-50 (2.8%, 69% unseen) are mid-ranked by every text
+  feature (median rank 38-47) and need new evidence (METHODS 20).
+- **Features (CPU, no text model):** date minus the query's best date (is this the query's best-dated train item?),
+  has train reviews x the query's best date (how seen the query looks), the item's store named in the reviews
+  (generic stores excluded), and a date likelihood ratio (Gaussian density of the item's train-review dates, 90-day
+  bandwidth, over the density of all review dates).
+- **Dev (100 candidates, 5-fold):** 12 features 0.7550 -> 16: 0.7608 (seen 0.819, unseen 0.722); with bge 0.7594 ->
+  0.7672. LightGBM over the same 16: 0.7568 (with bge it gained +0.015, without bge +0.002-0.006 over fold seeds).
+- **Kaggle:** pending (pool.sh).

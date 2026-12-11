@@ -20,6 +20,7 @@ python3 src/pool.py                                       # CPU, ~1 min: outputs
 python3 src/rerank.py --reranker checkpoints/rerank_minilm6_per-review_lambda --query-form per-review --depth 215 \
     --dev-candidates dev_pool --test-candidates test_pool --test                     # stage 2
 python3 src/review_match.py --model checkpoints/r2r_minilm6_lambda --pool --test --test-depth 50   # review-to-review
-python3 src/learned_fusion.py --pool --test                                         # CPU
-python3 src/assign.py --pool --run fusion_logistic --test --temperature 0.75           # CPU
-echo "done: outputs/assign_fusion_logistic_T0.75_pool.csv"
+python3 src/learned_fusion.py --pool --test                                         # CPU (input of stage3_modernbert.sh)
+python3 src/learned_fusion.py --pool --context --test                               # + 4 context features (METHODS 21)
+python3 src/assign.py --pool --run fusion_logistic+context --test --temperature 0.75   # CPU
+echo "done: outputs/assign_fusion_logistic+context_T0.75_pool.csv"
