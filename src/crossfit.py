@@ -8,7 +8,8 @@ Then (CPU) a first-level LightGBM fusion is fit on the 18,000 cross-fitted queri
 half simulated seen / unseen like dev, its memory = the train items outside that half) and scores the plain top-100
 of dev and test: outputs/scores/crossfit_{dev,test,dev_pool,test_pool}.npz. The usual fusion takes that score as one
 more feature (learned_fusion.py --extra crossfit), fit on dev as before, so r2r and stage 3 stay in it.
-Each step skips work whose output exists (rerun after a dropped runtime).
+Each step skips work whose output exists (rerun after a dropped runtime). The fusion step also writes each half's
+out-of-fold first-level scores (fit on the other half), 9,000-query sets for tuning the assignment (assign.py --halves).
 
 Usage: python3 src/crossfit.py --smoke     # GPU, minutes: 64 + 50 queries of fold 0, then deletes them
        python3 src/crossfit.py             # GPU, hours: both folds, then the fusion step
@@ -89,13 +90,20 @@ def gpu_fold(fold, fit, held, catalog, train, retriever, tag=""):
 def fusion(catalog, train_gold, test, train, dev, folds):
     item_index = {item["item_id"]: j for j, item in enumerate(catalog)}
     context = context_inputs(catalog, train_gold, test)
-    Xs, ys = [], []
+    Xs, ys, halves = [], [], []
     for fold, held in enumerate(folds):
         held_ids = {q["query_id"] for q in held}
-        queries, _, memory = simulate_dev(held, [q for q in train_gold if q["query_id"] not in held_ids], item_index)
+        queries, seen, memory = simulate_dev(held, [q for q in train_gold if q["query_id"] not in held_ids], item_index)
         rows, names, X, _ = features(f"crossfit{fold}", held, queries, memory, None, False, context=context)
         Xs.append(X)
         ys.append(rows == np.array([item_index[q["item_id"]] for q in held])[:, None])
+        halves.append((rows, seen.numpy()))
+    # out-of-fold scores of each half (fit on the other half), test-sized sets for tuning the assignment (assign.py --halves)
+    for fold, (rows, seen) in enumerate(halves):
+        other = 1 - fold
+        np.savez(SCORES_DIR / f"crossfit_oof{fold}.npz", candidate_rows=rows, fusion=fit_lgbm(Xs[other], ys[other])[0](Xs[fold]),
+                 gold=ys[fold], seen=seen, has_train=Xs[fold][..., names.index("has train reviews")] > 0)
+    print("saved outputs/scores/crossfit_oof{0,1}.npz: assign.py --halves", flush=True)
     X, y = np.concatenate(Xs), np.concatenate(ys)
     print(f"first-level fusion: {len(X):,} cross-fitted queries x {X.shape[1]}, {len(names)} features (no r2r)", flush=True)
     model = fit_lgbm(X, y)[0]

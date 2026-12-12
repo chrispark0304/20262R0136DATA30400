@@ -682,3 +682,27 @@ list-wise softmax loss with in-batch negatives (scale 20), warmup 10%.
   0.7654 / 0.7670 / 0.7598 (0.7641); logistic 0.7608, LightGBM 0.7616. The listwise softmax network is a slightly
   better combiner (+0.003 to +0.005, near the noise); attention between candidates adds +0.002, within noise,
   in line with the misses lacking evidence rather than lacking comparison.
+
+## 27. Assignment extensions, tuned on the cross-fitted halves (`assign.py --halves`, result pending)
+- **Why:** each item is gold for at most one test query (#12), but T=0.75 was picked on Kaggle alone: dev's 2,000
+  queries collide too rarely to measure the assignment. crossfit.py's two 9,000-query halves collide almost as often as
+  test, and their out-of-fold first-level scores (`crossfit_oof{0,1}.npz`, fit on the other half) are not in-sample.
+- **Options:** `--temperature auto` (T maximizing the gold's softmax likelihood on dev, per fusion model); `--none S`
+  (each query keeps S of its mass on "gold not here", which no capacity limits, so unsure queries push others less);
+  `--iterations N`; `--cap-train` / `--cap-other` (item capacity). The halves grid searches T scale, none, iterations.
+- **Capacities are not tuned on the halves:** there gold is ~33% of the memory items and ~12% of the rest, on test ~45%
+  and ~36%, so the halves would favor cutting both. Kaggle only.
+- **Check:** on a stand-in (dev split in two) the grid ran end to end; the numbers were meaningless (1,000 queries, and
+  memory items were never gold there).
+
+## 28. Stronger or second cross-encoders for an ensemble (eligibility by model card, 2026-12-12; result pending)
+- **Eligible** (training data documented, no Amazon named): ModernBERT-large (same MLM data as base, 395M, 8,192
+  tokens, arXiv 2412.13663); DeBERTa-v3-base/large (160GB DeBERTa-V2 data, ELECTRA-style RTD; 512-token pretraining, too
+  short for the 5-review concat form); e5-large-v2 (CCPairs + MS MARCO/NQ/NLI; stage 1, not the bottleneck at R@215
+  0.980); ms-marco-MiniLM-L12-v2, ms-marco-electra-base (MS MARCO; per-review, MiniLM-L6's role).
+- **Not eligible:** gte-modernbert-base (its GTE lineage's pretraining names Amazon reviews and Amazon QA); nomic /
+  lightonai modernbert-embed (training mixture not verifiable from the cards: TA rule, not used).
+- **Planned runs, each gated on dev before test scoring:** (a) the existing ModernBERT checkpoint on the top-50 instead
+  of top-30 (golds at 31-50, ~4% of dev, get no stage-3 score now; no training); (b) a second ModernBERT-base on the
+  reviews in reverse order (`rerank.py --review-order reverse`: a different view and seed of the strongest feature,
+  run name `..._rev`); (c) ModernBERT-large, same setting (A100 only: ~3x the base's cost and memory).

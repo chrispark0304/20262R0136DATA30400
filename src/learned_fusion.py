@@ -148,7 +148,7 @@ def features(split, queries, seen_queries, memory, r2r, per_review, stage3=None,
         saved = np.load(SCORES_DIR / f"{run}_{split}.npz")
         rows3 = saved["candidate_rows"][:, :stage3_depth]  # the fusion's top-D, best first
         for method in [m for m in ("per-review mean", "per-review max", "concat") if m in saved.files]:
-            name = f"stage 3 {method.split()[-1]} z" if n == 0 else f"{run.split('_')[0]} {method.split()[-1]} z"
+            name = f"stage 3 {method.split()[-1]} z" if n == 0 else f"{run} {method.split()[-1]} z"
             f[name] = lookup(rows3, z(saved[method][:, :stage3_depth].astype(np.float64)), rows)
     for name, retriever in (expansion or {}).items():  # full queries, like stage 1
         f[name] = z(candidate_bm25(retriever, queries, rows).astype(np.float64))

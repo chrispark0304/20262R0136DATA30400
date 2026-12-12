@@ -46,6 +46,7 @@ RERANKERS = {
     "minilm12": "cross-encoder/ms-marco-MiniLM-L12-v2",
     "electra": "cross-encoder/ms-marco-electra-base",
     "modernbert": "answerdotai/ModernBERT-base",  # MLM only (2T tokens English web, code, papers); 8,192 tokens; METHODS 20
+    "modernbert-large": "answerdotai/ModernBERT-large",  # same data and objective, 395M; METHODS 28
     "bge": "BAAI/bge-reranker-base",  # XLM-R base; MIT; trained on MS MARCO, NQ, HotpotQA, NLI + zh/multilingual, no Amazon
     "e5": str(ROOT / "checkpoints" / "dense_e5_ft"),  # our fine-tuned bi-encoder + a new scoring head
 }
@@ -252,6 +253,8 @@ def main():
     parser.add_argument("--rerank-on", metavar="RUN", help="third stage: rerank the top-depth of this saved stage-2 run")
     parser.add_argument("--rerank-on-method", default="per-review mean", help="that run's best dev combiner")
     parser.add_argument("--rerank-on-w", type=float, default=0.5, help="that run's best dev cross-encoder weight")
+    parser.add_argument("--review-order", choices=["given", "reverse"], default="given",
+                        help="reverse: join the 5 reviews last-first (concat form; a second view for an ensemble, METHODS 28)")
     parser.add_argument("--smoke", action="store_true")
     args = parser.parse_args()
 
@@ -268,6 +271,8 @@ def main():
         stage2 = (args.rerank_on, args.rerank_on_method, args.rerank_on_w) if args.rerank_on else None
         candidates = lambda split, queries: load_candidates(split, queries, args.first_stage, args.depth, stage2)
 
+    if args.review_order == "reverse":  # same queries, reviews in the other order (query ids unchanged)
+        train, dev, test = ([{**q, "reviews": q["reviews"][::-1]} for q in split] for split in (train, dev, test))
     # a stage-3 run never overwrites a stage-2 run's checkpoint, scores or CSV
     stage_tag = f"_top{args.depth}-of-{args.rerank_on}" if args.rerank_on else ""
     if args.ensemble:
@@ -277,13 +282,16 @@ def main():
         model = CrossEncoder(RERANKERS.get(args.reranker, args.reranker), num_labels=1, max_length=args.max_len)
         name = Path(RERANKERS.get(args.reranker, args.reranker)).name.removeprefix("rerank_")
         name += "" if stage_tag in name else stage_tag  # a saved stage-3 checkpoint already carries the tag
+        name += "_rev" if args.review_order == "reverse" and not name.endswith("_rev") else ""  # scores of another view
         if args.train:
             name = (f"{args.reranker}_{args.query_form}_{args.loss}" + (f"_ep{args.epochs}" if args.epochs > 1 else "")
-                    + stage_tag + ("_smoke" if args.smoke else ""))  # epochs in the name: never overwrite the 1-epoch run
+                    + stage_tag + ("_rev" if args.review_order == "reverse" else "")
+                    + ("_smoke" if args.smoke else ""))  # epochs in the name: never overwrite the 1-epoch run
             for stale in (SCORES_DIR / "parts").glob(f"{name}__*"):  # parts scored by the model this run replaces
                 stale.unlink()
             fine_tune(model, train, candidates("train", train)[0], item_index, item_texts, args,
                       ROOT / "checkpoints" / f"rerank_{name}")
+
 
         def score(split, queries, rows):
             scores = resumable_scores(name, split, queries, rows, lambda part_queries, part_rows, need: rerank_scores(
