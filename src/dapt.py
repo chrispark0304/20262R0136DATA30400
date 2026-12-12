@@ -7,18 +7,21 @@ Texts, one sequence each, in the forms the cross-encoder reads them:
     provided data during training, including the reviews in test_queries.json."
   - every catalog item (data.item_text), empty ones skipped.
 Reviews and items are never put in one sequence, so nothing links a query to its item.
-Setting: 30% masking (ModernBERT's own), 1,024 tokens, 1 epoch, lr 1e-4 (warmup 6%, linear decay), batch 32.
+Setting: 30% masking (ModernBERT's own), 1,024 tokens, 1 epoch, lr 1e-4 (warmup 6%, linear decay), batch 8 x 4
+accumulation = 32; vocabulary logits only at the masked tokens (sparse_prediction).
 1% of the sequences are held out; their MLM loss before and after training is the check that it adapted.
 Checkpoints every 500 steps: a dropped run resumes. Output: checkpoints/dapt_modernbert-base (rerank.py's
 "modernbert-dapt"), then the METHODS 20 recipe with --reranker modernbert-dapt.
 
-Usage: python3 src/dapt.py --smoke     # GPU, ~2 min: 64 sequences, 4 steps, then deletes its output
+Usage: python3 src/dapt.py --smoke     # GPU, ~2 min: the 64 longest sequences (peak memory), 4 steps, then deletes its output
        python3 src/dapt.py             # GPU, ~1 h on an L4 (estimate)
 """
 import argparse
 import math
+import os
 import shutil
 
+os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")  # before torch: less fragmentation
 import torch
 from datasets import Dataset
 from transformers import (AutoModelForMaskedLM, AutoTokenizer, DataCollatorForLanguageModeling, Trainer,
@@ -28,7 +31,7 @@ from data import ROOT, SEED, item_text, load_all, query_text, set_seed
 
 BASE = "answerdotai/ModernBERT-base"
 OUTPUT = ROOT / "checkpoints" / "dapt_modernbert-base"
-MAX_LEN, MASKING, LR, BATCH, ACCUMULATION, HELD_OUT = 1024, 0.3, 1e-4, 16, 2, 0.01
+MAX_LEN, MASKING, LR, BATCH, ACCUMULATION, HELD_OUT = 1024, 0.3, 1e-4, 8, 4, 0.01  # batch 16 x 1,024 ran out of memory on the L4
 
 
 def texts():
@@ -53,7 +56,7 @@ def main():
     tokenizer = AutoTokenizer.from_pretrained(BASE)
     data = texts()
     if args.smoke:
-        data = data[:32] + data[-32:]  # review sets and items both
+        data = sorted(data, key=len)[-64:]  # the longest: the first batch of group_by_length is the longest, so test its memory
     tokenize = lambda batch: tokenizer(batch["text"], truncation=True, max_length=MAX_LEN)  # the collator finds the special tokens
     dataset = Dataset.from_dict({"text": data}).map(tokenize, batched=True, remove_columns=["text"])
     split = dataset.train_test_split(test_size=max(HELD_OUT, 8 / len(dataset)), seed=SEED)
@@ -61,7 +64,7 @@ def main():
     print(f"{sum(lengths):,} tokens, {sum(n == MAX_LEN for n in lengths):,} sequences cut at {MAX_LEN}; "
           f"{len(split['train']):,} train / {len(split['test']):,} held out", flush=True)
 
-    model = AutoModelForMaskedLM.from_pretrained(BASE)
+    model = AutoModelForMaskedLM.from_pretrained(BASE, sparse_prediction=True)  # vocabulary logits only at masked tokens
     bf16 = torch.cuda.is_available() and torch.cuda.is_bf16_supported()
     trainer = Trainer(
         model=model,

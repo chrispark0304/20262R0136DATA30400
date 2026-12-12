@@ -740,7 +740,8 @@ list-wise softmax loss with in-batch negatives (scale 20), warmup 10%.
 - **Data:** every query's 5 reviews joined (train_gold 20,000 incl. dev, test 19,858; dev in as test is, so dev stays
   faithful) and every catalog item (50,000): 89,858 sequences, 26.2M words (~34M tokens); 1% held out.
 - **Setting:** ModernBERT-base, 30% masking (its own), 1,024 tokens, 1 epoch, lr 1e-4 (warmup 6%, linear), batch 32,
-  bf16 on L4/A100. Check: held-out MLM loss before vs after (must fall). Then METHODS 20's recipe unchanged with
+  bf16 on L4/A100; batch 8 x 4 accumulation and logits only at masked tokens (sparse_prediction: batch 16 ran out of
+  memory at step 0). Check: held-out MLM loss before vs after (must fall). Then METHODS 20's recipe unchanged with
   `--reranker modernbert-dapt`; compared alone (vs 0.7762) and together with the current ModernBERT (ensemble).
 - **Plan (a) result, ModernBERT on the top-50** (same checkpoint, no training): alone 0.6525 (top-30 0.678), best mix
   with the first fusion 0.7695 at w 0.1 (top-30 0.7700 at w 0.4); in the final fusion (pool, +context): logistic
