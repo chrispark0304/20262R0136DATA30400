@@ -16,7 +16,8 @@ Features (z = within the query's 100 candidates):
     stage 3 (--stage3 RUN [--stage3-depth D]): that rerank.py run's per-review mean / max z over its candidates
         (the fusion's top-D, NaN below), so a weak stage-3 model gets a small weight instead of replacing the ranking
     expansion (--expansion FILE, METHODS 14): BM25 z over LLM-written item phrases alone, and over item text + phrases
-    extra (--extra NAME, repeatable, METHODS 15): z of outputs/scores/NAME_<split>.npz's score (bm25_variants.py)
+    extra (--extra NAME, repeatable, METHODS 15): z of outputs/scores/NAME_<split>.npz's score (bm25_variants.py;
+        crossfit = METHODS 24's first-level fusion)
 Writes the scores as outputs/scores/fusion_<model><suffix>_{dev,test}.npz (fused order; dev = 5-fold out-of-fold), the
 input ranking of a third stage (rerank.py --rerank-on fusion_logistic --rerank-on-method fusion --rerank-on-w 1.0).
 Test: fit on the whole dev simulation, writes outputs/fusion_<model><suffix>.csv.
@@ -138,9 +139,9 @@ def features(split, queries, seen_queries, memory, r2r, per_review, stage3=None,
           "has train reviews": (~np.isnan(date)).astype(float)}
     if context:
         f |= context_features(queries, seen_queries, rows, memory, date, context)
-    width = r2r["candidate_rows"].shape[1]
-    assert np.array_equal(r2r["candidate_rows"], rows[:, :width]) and width >= TEXT_DEPTH
-    for a in ("mean", "max"):
+    for a in ("mean", "max") if r2r is not None else ():  # None: no r2r features (crossfit.py)
+        width = r2r["candidate_rows"].shape[1]
+        assert np.array_equal(r2r["candidate_rows"], rows[:, :width]) and width >= TEXT_DEPTH
         f[f"r2r {a}"] = np.full(rows.shape, np.nan)
         f[f"r2r {a}"][:, :TEXT_DEPTH] = r2r[a][:, :TEXT_DEPTH]
     for n, run in enumerate(stage3 or []):  # the first run keeps the feature names of the 14-feature fusion

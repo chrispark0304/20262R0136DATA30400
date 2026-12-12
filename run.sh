@@ -2,7 +2,8 @@
 # Reproduces the best Kaggle submission (per-review MiniLM-L6 cross-encoder, LambdaLoss, review-date and
 # review-to-review features on train items, combined by a logistic regression fit on dev, re-run by pool.sh on a
 # 215-candidate pool re-ordered with the review-date features, then a soft one-query-per-item assignment over all test
-# queries: Kaggle pending). bge-reranker-base (stage 3, METHODS 13) is not used: its card does not document the
+# queries; METHODS 21 context features: Kaggle 0.81005; METHODS 20 ModernBERT over the 5 reviews joined on the
+# fusion's top-30, one more fusion feature: Kaggle 0.81992 (logistic), 0.82384 with the LightGBM fusion). bge-reranker-base (stage 3, METHODS 13) is not used: its card does not document the
 # training data, and the TA ruled on 2026-12-11 that such checkpoints must not be used.
 # Data must be in data/ (see README.md). GPU needed (tested on an NVIDIA L4); every step fixes seed 42.
 set -euo pipefail
@@ -17,5 +18,11 @@ python3 src/review_match.py --train --loss lambda --test  # + review-date and re
 python3 src/learned_fusion.py --test                     # logistic fusion of all stage scores (CPU), outputs/fusion_logistic.csv
 bash pool.sh                                             # METHODS 17: same models on a date-aware 215-candidate pool,
                                                          # then the one-query-per-item assignment (Sinkhorn, CPU)
-cp "outputs/assign_fusion_logistic+context_T0.75_pool.csv" outputs/2025320061_final.csv
+MB=modernbert_concat_lambda_ep2_top30-of-fusion_logistic   # METHODS 20, GPU: training ~5 h, scoring ~3 h
+python3 src/rerank.py --reranker modernbert --train --loss lambda --query-form concat --depth 30 --negatives 7 \
+    --max-len 1536 --train-batch 8 --epochs 2 --lr 3e-5 --rerank-on fusion_logistic --rerank-on-method fusion \
+    --rerank-on-w 1.0 --dev-candidates dev_pool --test-candidates test_pool --test
+python3 src/learned_fusion.py --pool --context --stage3 $MB --test                   # CPU
+python3 src/assign.py --pool --run "fusion_lgbm+context+$MB" --test --temperature 0.75   # LightGBM fusion
+cp "outputs/assign_fusion_lgbm+context+${MB}_T0.75_pool.csv" outputs/2025320061_final.csv
 echo "final submission: outputs/2025320061_final.csv"

@@ -582,7 +582,15 @@ list-wise softmax loss with in-batch negatives (scale 20), warmup 10%.
 - **Setting:** joined query + item text up to 1,536 tokens (5.8% of pairs cut), LambdaLoss, 7 negatives from each
   train query's fused top-30, 2 epochs, lr 3e-5; scores the pool fusion's top-30 (beyond 30, bge lifted 3% of golds
   at input ranks 31-50 and none below 50 into the top-10).
-- **Result:** pending.
+- **Cost:** training 4,500 steps (2 epochs) 4 h 50 min on the L4; dev scoring (60k pairs) 15 min.
+- **Dev (pool, top-30 of the 12-feature fusion):** mixed into the input ranking (unweighted R@10) 0.7620 -> 0.7700 at
+  weight 0.4 (alone 0.678). As a fusion feature with the 16 features of METHODS 21 (17 features): logistic 0.7648
+  (seen 0.838 / unseen 0.716), LightGBM 0.7762 (0.823 / 0.745; the concat score takes 41% of its gain); +0.0114 and
+  +0.0112 over the same models without it (0.7534, 0.7650).
+- **Kaggle (logistic, + assign T=0.75):** 0.81992 (submission 30, +0.0099 over 28, matching dev's +0.0114; in
+  run.sh until 31). Test scoring of the 596k joined pairs took about 3 h on the L4.
+- **Kaggle (LightGBM fusion, + assign T=0.75):** 0.82384 (submission 31, +0.0039 over the logistic; dev +0.0114).
+  Best so far, in run.sh. LightGBM gains from a strong new feature (as with bge), and on the 215-wide pool.
 
 ## 21. Context features in the learned fusion (`learned_fusion.py --context`)
 - **Why:** golds at fusion ranks 11-30 (11% of dev) are mostly ranked top-10 by at least one single feature (79%), so
@@ -594,4 +602,83 @@ list-wise softmax loss with in-batch negatives (scale 20), warmup 10%.
   bandwidth, over the density of all review dates).
 - **Dev (100 candidates, 5-fold):** 12 features 0.7550 -> 16: 0.7608 (seen 0.819, unseen 0.722); with bge 0.7594 ->
   0.7672. LightGBM over the same 16: 0.7568 (with bge it gained +0.015, without bge +0.002-0.006 over fold seeds).
-- **Kaggle:** pending (pool.sh).
+- **Baseline without bge (12 features, pool 215, assign T=0.75):** Kaggle 0.80259 (submission 27; plain 100
+  candidates with assign T=0.5 got 0.80481, so bge was worth about +0.013 on Kaggle).
+- **Dev on the pool (215):** 12 features 0.7478 -> 16: logistic 0.7534 (0.835 / 0.699), LightGBM 0.7650 (0.819 /
+  0.729): on the wider pool LightGBM leads, unlike on 100 candidates.
+- **Kaggle with the 4 context features:** 0.81005 (submission 28, +0.0075 over 27; in run.sh). bge-free best.
+
+## 22. More context-style features, and what limits the fusion (dev, 100 candidates, 16-feature base 0.7608)
+- **Single additions, fold seeds 42 / 1 / 2 (base 0.7608 / 0.7614 / 0.7602), all within noise:**
+  leaf-category agreement (TF-IDF classifiers: query reviews -> 500 leaf categories, top-1 0.68, top-5 0.92; item
+  text -> category, 0.81; train items use their label) 0.7606 / 0.7574 / 0.7600; rating gap to the item's train
+  reviews 0.7602 / 0.7588 / 0.7596; votes (single features ranking it top-10) 0.7644 / 0.7600 / 0.7664; RRF over
+  features 0.7606 / 0.7572 / 0.7608; r2r minus the query's best 0.7604 / 0.7616 / 0.7596; stage 2 minus the
+  query's best 0.7616 / 0.7610 / 0.7618; all six 0.7622 / 0.7610 / 0.7620; features x the query's best date (7
+  products) 0.7600 / 0.7580 / 0.7604. The text models already carry the category; the logistic is saturated.
+- **Learning curve (training queries per fold 400 / 800 / 1,600):** logistic 0.7576 / 0.7618 / 0.7611 (flat from
+  ~800), LightGBM 0.7413 / 0.7529 / 0.7613 (+0.012, +0.008 per doubling, still rising). The fusion is short of
+  queries with out-of-sample stage scores, not of features.
+- **Re-simulating each dev query 2 or 4 times (other seen/unseen draws, held-out reviews; r2r dropped):** logistic
+  0.7586 / 0.7592 / 0.7590, LightGBM 0.7563 / 0.7544 / 0.7574 for 1 / 2 / 4 versions: no gain, the extra rows share
+  the same stage-1/2 scores. New queries are what helps (cross-fitting, proposed).
+
+## 23. Experts, self-training on test, and the category quotas (dev, 100 candidates, 16-feature logistic 0.7608)
+- **Experts by candidate type** (a second linear model for train-item candidates: every feature x has train
+  reviews): 0.7600. Query-level experts need a seen/unseen gate, which is not detectable (METHODS 19); the
+  has-train and context features already act as a soft gate.
+- **Self-training on test:** a logistic fit on 4 dev folds labels test queries with its top-1 (dev precision of that
+  top-1: 0.634 / 0.794 / 0.896 at top-1 softmax >= 0.3 / 0.5 / 0.7); refit on dev + those test queries.
+  Logistic 0.7588 / 0.7584 / 0.7522, LightGBM 0.7584 / 0.7602 / 0.7552 (10,219 / 6,291 / 3,951 queries) vs
+  0.7608 / 0.7622 without: worse. Confident queries are the ones the teacher already ranks right.
+- **Category quotas:** train_gold has exactly 350 leaf categories x 20 queries, 100 x 35 and 50 x 190 (= 20,000);
+  test has 19,858. Holding out half of each category, a TF-IDF query classifier gets top-1 0.628 / top-3 0.830;
+  Sinkhorn-balancing its posteriors (T=0.5) to the known counts gives 0.702 / 0.881. Not yet tried on item ranking.
+- **Category quotas on item ranking (dev 2,000 inside the held half of every category; 16-feature fusion + the
+  category score log sum_c P(c | query) P(c | item), fold seeds 42 / 1 / 2):** first run, only the classifier's half
+  of the items labeled: LightGBM 0.7616 -> 0.7711 balanced (plain 0.7636). That gain was an artifact: dev golds were
+  never among the labeled items, so "labeled" meant "not the gold". Faithful run (every memory item labeled, as on
+  test, where all train items have their category): logistic 0.7608 -> 0.7574 balanced (plain 0.7596), LightGBM
+  0.7616 -> 0.7648 balanced (plain 0.7620), within noise. Balancing sharpens the query's category (0.635 -> 0.708) but
+  the ranking already separates categories; the remaining errors are within a category. Not adopted.
+
+## 24. Cross-fitting the stages, so the fusion learns from 18,000 more queries (`src/crossfit.py`)
+- **Why:** the fusion is fit on the 2,000 dev queries only (train queries have in-sample stage scores); its LightGBM
+  still gains +0.008 per doubling of queries (METHODS 22), while re-simulating the same queries does not help.
+- **How:** the train split is halved (seed 42). Per half, e5 and MiniLM are fine-tuned on the other half with the
+  production settings, then retrieve (BM25 + dense z-fusion, alpha 0.1) and score (per-review, top-100) this half:
+  splits crossfit0 / crossfit1, scored by models that never saw them. A first-level LightGBM over the 14 features
+  without r2r (each half simulated seen / unseen like dev; memory = train items outside the half) is fit on the
+  18,000 queries and scores the plain top-100 of dev and test (`outputs/scores/crossfit_*.npz`). Its score enters the
+  usual dev-fit fusion as one more feature (`learned_fusion.py --extra crossfit`), next to r2r and stage 3. The
+  production models and their dev / test scores are unchanged.
+- **Checks:** the first level alone on dev (fit only on cross-fitted queries, scored by half-data models, applied to
+  full-model scores: the test situation) vs the dev-fit LightGBM; then the fusion with --extra crossfit.
+- **Result:** pending (GPU, about 2.5 h per half, estimated).
+
+## 25. Contrastive word match among a query's own candidates (dev, 100 candidates, 16-feature base)
+- **Why:** golds at ranks 11-20 (7.6% on the pool) may lose to near-identical variants; every feature scores each
+  candidate alone, so none asks "does the review name what only this variant has?".
+- **Feature:** sum over the item's words that the reviews use of log((k + 1) / (df + 0.5)), df counted among the
+  query's top-k candidates by the fused score (k = 10, 20, 100), plus the count of matched words that at most 2 of
+  the top-20 carry. Z-scored per query.
+- **Result (R@10, fold seeds 42 / 1 / 2 mean; base logistic 0.7608, LightGBM 0.7616):** top-10 0.7606 / 0.7599,
+  top-20 0.7617 / 0.7610, top-100 0.7607 / 0.7623, unique hits 0.7612 / 0.7617; golds at 11-20 stay at 7.5-7.8%.
+  No gain: with METHODS 18 (a near-duplicate title in the top-10 as often for missed golds as for found ones), the
+  misses are not mainly variants told apart by a word.
+
+## 26. What the missed queries look like (dev, 16-feature logistic, 5-fold; data only, no model)
+- **No catalog-order artifact:** train golds spread evenly over the 50k catalog positions (1,964-2,043 per 5k).
+- **Little hubness on test (submission 31):** 45,334 distinct items over 19,858 top-10 lists; the most frequent item
+  is in 28 lists, items in >= 20 lists take 0.6% of the slots. Top-1 still collides: 2,397 items are top-1 for 2+
+  queries (4,980 queries), although each item is the gold of at most one test query.
+- **Short reviews fail:** median words per review 62 for golds in the top-10 vs 49 at 11-20 and 52 at 21-100; R@10 by
+  length quartile 0.713 / 0.738 / 0.802 / 0.831. Rating, helpful votes and the review date span barely differ. The
+  misses are queries with little text, which no per-pair text model can fix; evidence from outside the pair (other
+  queries through the one-to-one assignment, dates) is what remains.
+- **Context-aware ranker (Pobrotyn et al. 2020, arXiv 2005.10084) on the 16 features:** per-candidate MLP (32 units,
+  missing-value flags) + 2 self-attention layers over the query's 100 candidates, softmax loss on the gold, 40
+  epochs, 5-fold, fold seeds 42 / 1 / 2: 0.7672 / 0.7642 / 0.7666 (mean 0.7660); the same network without attention
+  0.7654 / 0.7670 / 0.7598 (0.7641); logistic 0.7608, LightGBM 0.7616. The listwise softmax network is a slightly
+  better combiner (+0.003 to +0.005, near the noise); attention between candidates adds +0.002, within noise,
+  in line with the misses lacking evidence rather than lacking comparison.
