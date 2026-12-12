@@ -706,3 +706,7 @@ list-wise softmax loss with in-batch negatives (scale 20), warmup 10%.
   of top-30 (golds at 31-50, ~4% of dev, get no stage-3 score now; no training); (b) a second ModernBERT-base on the
   reviews in reverse order (`rerank.py --review-order reverse`: a different view and seed of the strongest feature,
   run name `..._rev`); (c) ModernBERT-large, same setting (A100 only: ~3x the base's cost and memory).
+- **First halves grid** (first-level out-of-fold scores, 2 x 9,000 queries, 100 candidates; not comparable with the
+  pipeline's dev R@10): no assignment 0.7376; likelihood-fit T 0.968 0.7400; T x0.5 0.7425 (300 iterations 0.7430);
+  none 0.05 / 0.2 lower at every T (0.7402 / 0.7387 at x0.5). So: sharper than the likelihood T, no "not here" mass,
+  iterations do not matter. Second grid: T x0.15-0.7.

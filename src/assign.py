@@ -71,9 +71,10 @@ def halves():
     base = [weighted_recall(d["fusion"], d["seen"], d["gold"]) for d in data]
     print(f"  no assignment: R@{TOP_K} {np.mean(base):.4f} ({base[0]:.4f} / {base[1]:.4f})")
     results = []
-    for scale in (0.5, 1.0, 2.0):
-        for none in (0.0, 0.05, 0.2):
-            for iterations in (ITERATIONS, 300):
+    # first grid (METHODS 27): none > 0 hurt, 300 iterations ~ 50, lower T better down to x0.5
+    for scale in (0.15, 0.25, 0.35, 0.5, 0.7):
+        for none in (0.0,):
+            for iterations in (ITERATIONS,):
                 # capacities not tuned here: in the halves gold is ~33% of memory items and ~12% of the rest, on test
                 # ~45% and ~36%, so the halves would favor cutting both; try --cap-* on Kaggle only
                 for cap_train, cap_other in ((1, 1),):
