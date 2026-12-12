@@ -47,6 +47,7 @@ RERANKERS = {
     "electra": "cross-encoder/ms-marco-electra-base",
     "modernbert": "answerdotai/ModernBERT-base",  # MLM only (2T tokens English web, code, papers); 8,192 tokens; METHODS 20
     "modernbert-large": "answerdotai/ModernBERT-large",  # same data and objective, 395M; METHODS 28
+    "modernbert-dapt": str(ROOT / "checkpoints" / "dapt_modernbert-base"),  # ModernBERT-base + MLM on our texts; METHODS 29
     "bge": "BAAI/bge-reranker-base",  # XLM-R base; MIT; trained on MS MARCO, NQ, HotpotQA, NLI + zh/multilingual, no Amazon
     "e5": str(ROOT / "checkpoints" / "dense_e5_ft"),  # our fine-tuned bi-encoder + a new scoring head
 }

@@ -654,7 +654,7 @@ list-wise softmax loss with in-batch negatives (scale 20), warmup 10%.
   production models and their dev / test scores are unchanged.
 - **Checks:** the first level alone on dev (fit only on cross-fitted queries, scored by half-data models, applied to
   full-model scores: the test situation) vs the dev-fit LightGBM; then the fusion with --extra crossfit.
-- **Result:** pending (GPU, about 2.5 h per half, estimated).
+- **Result:** see "24 (result)" below (Kaggle #32 logistic 0.82092, #33 LightGBM 0.82344 vs 0.82384: not adopted).
 
 ## 25. Contrastive word match among a query's own candidates (dev, 100 candidates, 16-feature base)
 - **Why:** golds at ranks 11-20 (7.6% on the pool) may lose to near-identical variants; every feature scores each
@@ -710,3 +710,40 @@ list-wise softmax loss with in-batch negatives (scale 20), warmup 10%.
   pipeline's dev R@10): no assignment 0.7376; likelihood-fit T 0.968 0.7400; T x0.5 0.7425 (300 iterations 0.7430);
   none 0.05 / 0.2 lower at every T (0.7402 / 0.7387 at x0.5). So: sharper than the likelihood T, no "not here" mass,
   iterations do not matter. Second grid: T x0.15-0.7.
+- **Second halves grid:** T x0.15 0.7415, x0.25 0.7419, x0.35 0.7422, x0.5 0.7425, x0.7 0.7418 (no assignment
+  0.7376): flat from x0.25 to x0.7. The final LightGBM fusion (+context +ModernBERT +crossfit) fits T 0.968 on dev,
+  so Kaggle's T=0.75 is x0.77, within 0.0007 of the best. **Conclusion:** the assignment's gain (+0.005 on the halves)
+  is already taken at T=0.75; calibration, the "not here" mass and iterations add nothing. Capacities stay untested.
+
+## 24 (result). Cross-fitting
+- GPU stage on SageMaker L4: stage 2 R@10 on a held half 0.6756 (dev ~0.70: MiniLM fit on 9,000 queries, not 18,000).
+- First level alone (18,000 cross-fitted queries, 14 features, no r2r), plain 100 dev candidates: R@10 0.7620, level
+  with the dev-fit 16-feature fusion with r2r (0.7608 logistic / 0.7616 LightGBM).
+- As an 18th feature of the final fusion (pool 215, +context +ModernBERT): logistic 0.7648 -> 0.7674, LightGBM
+  0.7762 -> 0.7730 (both within noise). **Kaggle #32: 0.82092.** By top-1 overlap the submitted file is the
+  logistic one (0.846 with #30 logistic, 0.750 with #31 LightGBM; #30 vs #31 is 0.739), so logistic 0.81992 ->
+  0.82092 (+0.0010, noise; dev +0.0026), confirmed by checksum. **LightGBM #33: 0.82344 vs #31 0.82384 (-0.0004,
+  noise). Not adopted:** ~5 GPU hours for no gain; the cross-fitted score re-combines stage-1/2 scores the fusion
+  already has. The
+  halves remain useful as the assignment bench (#27).
+- **Kaggle #34:** #31's fusion (LightGBM, +context +ModernBERT) with T = 0.5 x its dev-fit T: **0.82697 vs 0.82384 at
+  T 0.75 (+0.0031), adopted** (run.sh). Larger than the halves' +0.0007: test's 19,858 queries collide more than a
+  9,000-query half, so sharper assignment pays more there.
+
+## 29. Domain-adaptive MLM pretraining of ModernBERT before stage 3 (`src/dapt.py`, result pending)
+- **Why:** ModernBERT-base was pretrained on web, code and papers; reviews and catalog text are another register, and
+  the 99,000 test reviews are text no stage has read yet. Gururangan et al. 2020 ("Don't Stop Pretraining"): MLM on
+  in-domain / task text before fine-tuning helps, most when labels are few (here 18,000 labeled queries, so the gain is
+  expected smaller). It is also a second, differently initialized ModernBERT for an ensemble (replaces #28's plan b).
+- **Rules:** provided data only; the PDF: "You may use all provided data during training, including the reviews in
+  test_queries.json." No labels: review sets and items are separate sequences, nothing links a query to its item.
+- **Data:** every query's 5 reviews joined (train_gold 20,000 incl. dev, test 19,858; dev in as test is, so dev stays
+  faithful) and every catalog item (50,000): 89,858 sequences, 26.2M words (~34M tokens); 1% held out.
+- **Setting:** ModernBERT-base, 30% masking (its own), 1,024 tokens, 1 epoch, lr 1e-4 (warmup 6%, linear), batch 32,
+  bf16 on L4/A100. Check: held-out MLM loss before vs after (must fall). Then METHODS 20's recipe unchanged with
+  `--reranker modernbert-dapt`; compared alone (vs 0.7762) and together with the current ModernBERT (ensemble).
+- **Plan (a) result, ModernBERT on the top-50** (same checkpoint, no training): alone 0.6525 (top-30 0.678), best mix
+  with the first fusion 0.7695 at w 0.1 (top-30 0.7700 at w 0.4); in the final fusion (pool, +context): logistic
+  0.7648 -> 0.7688, LightGBM 0.7762 -> 0.7756. Within noise: the golds it newly scores at ranks 31-50 come with more
+  confusers. **Not adopted** (test scoring not run). Golds at 11-30 already have a ModernBERT score; they need a
+  better ModernBERT, not a wider one.

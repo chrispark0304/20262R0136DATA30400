@@ -3,7 +3,8 @@
 # review-to-review features on train items, combined by a logistic regression fit on dev, re-run by pool.sh on a
 # 215-candidate pool re-ordered with the review-date features, then a soft one-query-per-item assignment over all test
 # queries; METHODS 21 context features: Kaggle 0.81005; METHODS 20 ModernBERT over the 5 reviews joined on the
-# fusion's top-30, one more fusion feature: Kaggle 0.81992 (logistic), 0.82384 with the LightGBM fusion). bge-reranker-base (stage 3, METHODS 13) is not used: its card does not document the
+# fusion's top-30, one more fusion feature: Kaggle 0.81992 (logistic), 0.82384 with the LightGBM fusion; METHODS 27 assignment at half the T fit on dev:
+# Kaggle 0.82697). bge-reranker-base (stage 3, METHODS 13) is not used: its card does not document the
 # training data, and the TA ruled on 2026-12-11 that such checkpoints must not be used.
 # Data must be in data/ (see README.md). GPU needed (tested on an NVIDIA L4); every step fixes seed 42.
 set -euo pipefail
@@ -23,6 +24,9 @@ python3 src/rerank.py --reranker modernbert --train --loss lambda --query-form c
     --max-len 1536 --train-batch 8 --epochs 2 --lr 3e-5 --rerank-on fusion_logistic --rerank-on-method fusion \
     --rerank-on-w 1.0 --dev-candidates dev_pool --test-candidates test_pool --test
 python3 src/learned_fusion.py --pool --context --stage3 $MB --test                   # CPU
-python3 src/assign.py --pool --run "fusion_lgbm+context+$MB" --test --temperature 0.75   # LightGBM fusion
-cp "outputs/assign_fusion_lgbm+context+${MB}_T0.75_pool.csv" outputs/2025320061_final.csv
+RUN="fusion_lgbm+context+$MB"                                                        # LightGBM fusion
+FIT=$(python3 src/assign.py --pool --run "$RUN" --temperature auto --test | awk '/test temperature/ {print $3}')
+T=$(python3 -c "print(round($FIT * 0.5, 3))")   # half the T fit on dev (METHODS 27): Kaggle 0.82697 vs 0.82384 at T 0.75
+python3 src/assign.py --pool --run "$RUN" --test --temperature $T
+cp "outputs/assign_${RUN}_T${T}_pool.csv" outputs/2025320061_final.csv
 echo "final submission: outputs/2025320061_final.csv"
