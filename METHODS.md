@@ -730,7 +730,7 @@ list-wise softmax loss with in-batch negatives (scale 20), warmup 10%.
   T 0.75 (+0.0031), adopted** (run.sh). Larger than the halves' +0.0007: test's 19,858 queries collide more than a
   9,000-query half, so sharper assignment pays more there.
 
-## 29. Domain-adaptive MLM pretraining of ModernBERT before stage 3 (`src/dapt.py`, result pending)
+## 29. Domain-adaptive MLM pretraining of ModernBERT before stage 3 (`src/dapt.py`, Kaggle 0.84822, adopted)
 - **Why:** ModernBERT-base was pretrained on web, code and papers; reviews and catalog text are another register, and
   the 99,000 test reviews are text no stage has read yet. Gururangan et al. 2020 ("Don't Stop Pretraining"): MLM on
   in-domain / task text before fine-tuning helps, most when labels are few (here 18,000 labeled queries, so the gain is
@@ -748,3 +748,11 @@ list-wise softmax loss with in-batch negatives (scale 20), warmup 10%.
   0.7648 -> 0.7688, LightGBM 0.7762 -> 0.7756. Within noise: the golds it newly scores at ranks 31-50 come with more
   confusers. **Not adopted** (test scoring not run). Golds at 11-30 already have a ModernBERT score; they need a
   better ModernBERT, not a wider one.
+- **Result (dev):** held-out MLM loss 1.9128 -> 1.6164 (perplexity 6.77 -> 5.04). Stage 3 with the DAPT checkpoint:
+  best mix with the first fusion 0.7950 at w 0.6 (plain ModernBERT 0.7700 at w 0.4). Final fusion (pool, +context, 17
+  features with DAPT in place of ModernBERT): logistic 0.7952, LightGBM 0.7950 (vs 0.7648 / 0.7762), about +0.019, three
+  times the dev resolution. Both ModernBERTs together (18 features): logistic 0.7946, LightGBM 0.7932: the plain one adds
+  nothing (DAPT takes 65% of LightGBM's gain). Test: DAPT alone, LightGBM fusion, assignment at half the fit T.
+- **Kaggle #35: 0.84822** (vs #34 0.82697, +0.021, as large as the dev gain): DAPT ModernBERT alone, LightGBM fusion,
+  assignment at T 0.484 (= 0.5 x the fit 0.968; top-1 changed for 15.4%). Top-1 agrees with #34 on 64.3%. **Adopted**,
+  run.sh updated (dapt.py before the stage-3 training).

@@ -15,6 +15,9 @@ Checkpoints every 500 steps: a dropped run resumes. Output: checkpoints/dapt_mod
 
 Usage: python3 src/dapt.py --smoke     # GPU, ~2 min: the 64 longest sequences (peak memory), 4 steps, then deletes its output
        python3 src/dapt.py             # GPU, ~1 h on an L4 (estimate)
+       python3 src/dapt.py --init checkpoints/dapt_modernbert-base --suffix _ep2 --lr 5e-5   # METHODS 31: one more
+           epoch from the first DAPT checkpoint -> checkpoints/dapt_modernbert-base_ep2 (same held-out set: the
+           "before" loss is the first DAPT's, so the assert checks that the extra epoch still helps)
 """
 import argparse
 import math
@@ -46,32 +49,37 @@ def texts():
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--smoke", action="store_true")
+    parser.add_argument("--init", default=BASE, help="start checkpoint (METHODS 31: the first DAPT output)")
+    parser.add_argument("--suffix", default="", help="appended to the output name, e.g. _ep2")
+    parser.add_argument("--lr", type=float, default=LR)
+    parser.add_argument("--max-len", type=int, default=MAX_LEN)
+    parser.add_argument("--batch", type=int, default=BATCH, help="per step; batch x accumulation stays 32")
     args = parser.parse_args()
     set_seed()
-    output = OUTPUT.with_name(OUTPUT.name + "_smoke") if args.smoke else OUTPUT
+    output = OUTPUT.with_name(OUTPUT.name + args.suffix + ("_smoke" if args.smoke else ""))
     if (output / "config.json").exists():
         return print(f"{output} exists: delete it to retrain")
     work = output.with_name(output.name + "_work")  # trainer checkpoints, for resuming
 
-    tokenizer = AutoTokenizer.from_pretrained(BASE)
+    tokenizer = AutoTokenizer.from_pretrained(args.init)
     data = texts()
     if args.smoke:
         data = sorted(data, key=len)[-64:]  # the longest: the first batch of group_by_length is the longest, so test its memory
-    tokenize = lambda batch: tokenizer(batch["text"], truncation=True, max_length=MAX_LEN)  # the collator finds the special tokens
+    tokenize = lambda batch: tokenizer(batch["text"], truncation=True, max_length=args.max_len)  # the collator finds the special tokens
     dataset = Dataset.from_dict({"text": data}).map(tokenize, batched=True, remove_columns=["text"])
     split = dataset.train_test_split(test_size=max(HELD_OUT, 8 / len(dataset)), seed=SEED)
     lengths = [len(x) for x in dataset["input_ids"]]
-    print(f"{sum(lengths):,} tokens, {sum(n == MAX_LEN for n in lengths):,} sequences cut at {MAX_LEN}; "
+    print(f"{sum(lengths):,} tokens, {sum(n == args.max_len for n in lengths):,} sequences cut at {args.max_len}; "
           f"{len(split['train']):,} train / {len(split['test']):,} held out", flush=True)
 
-    model = AutoModelForMaskedLM.from_pretrained(BASE, sparse_prediction=True)  # vocabulary logits only at masked tokens
+    model = AutoModelForMaskedLM.from_pretrained(args.init, sparse_prediction=True)  # vocabulary logits only at masked tokens
     bf16 = torch.cuda.is_available() and torch.cuda.is_bf16_supported()
     trainer = Trainer(
         model=model,
         args=TrainingArguments(
-            output_dir=str(work), num_train_epochs=1, max_steps=4 if args.smoke else -1, learning_rate=LR,
-            warmup_ratio=0.06, lr_scheduler_type="linear", weight_decay=0.01, per_device_train_batch_size=BATCH,
-            per_device_eval_batch_size=BATCH, gradient_accumulation_steps=ACCUMULATION, group_by_length=True,
+            output_dir=str(work), num_train_epochs=1, max_steps=4 if args.smoke else -1, learning_rate=args.lr,
+            warmup_ratio=0.06, lr_scheduler_type="linear", weight_decay=0.01, per_device_train_batch_size=args.batch,
+            per_device_eval_batch_size=args.batch, gradient_accumulation_steps=BATCH * ACCUMULATION // args.batch, group_by_length=True,
             bf16=bf16, fp16=torch.cuda.is_available() and not bf16, logging_steps=1 if args.smoke else 100,
             save_strategy="steps", save_steps=500, save_total_limit=1, eval_strategy="no", report_to="none",
             seed=SEED, dataloader_num_workers=2),

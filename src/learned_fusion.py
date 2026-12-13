@@ -225,8 +225,9 @@ def main():
     print(f"dev simulation {len(dev)} queries x {X.shape[1]} candidates, {len(names)} features; R@{TOP_K} overall / seen / unseen")
     print(f"  stage 2 alone              {'%.4f / %.4f / %.4f' % recall(-X[..., names.index('stage-2 rank')])}")
     folds = list(KFold(5, shuffle=True, random_state=SEED).split(X))
+    dev_scores = {}
     for name, fit in MODELS.items():
-        out_of_fold = np.zeros(y.shape)
+        out_of_fold = dev_scores[name] = np.zeros(y.shape)
         for fit_idx, eval_idx in folds:
             out_of_fold[eval_idx] = fit(X[fit_idx], y[fit_idx])[0](X[eval_idx])
         print(f"  {name:<26} {'%.4f / %.4f / %.4f' % recall(out_of_fold)}  (5-fold)", flush=True)
@@ -235,13 +236,17 @@ def main():
         label = "coefficient (standardized)" if name == "logistic" else "gain share"
         print(f"    {label}: " + ", ".join(f"{n} {w:+.2f}" if name == "logistic" else f"{n} {w:.1%}"
                                        for n, w in sorted(zip(names, weights), key=lambda t: -abs(t[1]))))
+    ensemble = sum(z(v) for v in dev_scores.values())  # METHODS 30: model families err differently; z-sum per query
+    print(f"  {'ens (z logistic + z lgbm)':<26} {'%.4f / %.4f / %.4f' % recall(ensemble)}  (5-fold)", flush=True)
+    save_fusion(SCORES_DIR / f"fusion_ens{suffix}_dev{pool}.npz", rows, pos, ensemble)
 
     if args.test:
         memory = {item_index[q["item_id"]]: q["reviews"] for q in train_gold}
         test_rows, _, X_test, test_pos = features("test" + pool, test, test, memory, np.load(SCORES_DIR / f"{R2R}_test{pool}.npz"),
                                                   per_review, *stage3, expansion, args.extra, context)
-        for name, fit in MODELS.items():
-            scores = fit(X, y)[0](X_test)
+        test_scores = {name: fit(X, y)[0](X_test) for name, fit in MODELS.items()}
+        test_scores["ens"] = sum(z(v) for v in test_scores.values())
+        for name, scores in test_scores.items():
             save_fusion(SCORES_DIR / f"fusion_{name}{suffix}_test{pool}.npz", test_rows, test_pos, scores)
             write_submission(test, ranked_ids(torch.from_numpy(scores), test_rows, item_ids), item_ids,
                              OUT_DIR / f"fusion_{name}{suffix}{pool}.csv")

@@ -13,3 +13,4 @@ __pycache__/
 .env
 # account / credential files
 AWS_SageMaker_Account.xlsx
+*.tgz
