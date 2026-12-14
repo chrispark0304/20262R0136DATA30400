@@ -10,8 +10,8 @@
 #   bash stage3_dapt2.sh b-dapt   # ~1-1.5 h: MLM epoch 2. Gate: held-out loss below the first DAPT's 1.6164
 #   bash stage3_dapt2.sh b-dev    # ~6-7 h: fine-tune + dev scoring + fusion. Gate: lgbm >= base + 0.005
 #   bash stage3_dapt2.sh b-test   # ~3-4 h: test scoring + fusion with --test
-#   bash stage3_dapt2.sh submit RUN   # CPU: assignment (half the dev-fit T) -> outputs/2025320061_final.csv
-#                                     # RUN = the stage-3 run, e.g. the value of $A or $B below
+#   bash stage3_dapt2.sh submit RUN [MODEL]   # CPU: assignment (half the dev-fit T) -> outputs/2025320061_final.csv
+#                                     # RUN = the stage-3 run, e.g. the value of $A or $B below; MODEL lgbm (default) or ens
 # Runs in parts that resume after a dropped runtime (rerank.py scoring, dapt.py every 500 steps); fine-tuning does not.
 # If b-dev runs out of memory: TRAIN_BATCH=6 bash stage3_dapt2.sh b-dev
 set -euo pipefail
@@ -41,10 +41,10 @@ case "${1:-}" in
           rm -rf checkpoints/rerank_modernbert-dapt2_concat_lambda_smoke
           python3 src/rerank.py --reranker modernbert-dapt2 --train --loss lambda --depth 30 --negatives 7 --max-len 2048 \
               --train-batch $TB --epochs 2 --lr 3e-5 $COMMON 2>&1 | tee -a $LOG
-          fusion $B ;;
+          fusion $A --stage3 $B ;;   # B as a second stage-3 feature next to A (gate: lgbm >= A + 0.005)
   b-test) python3 src/rerank.py --reranker checkpoints/rerank_$B --depth 30 --max-len 2048 $COMMON --test 2>&1 | tee -a $LOG
-          fusion $B --test ;;
-  submit) RUN="fusion_lgbm+context+$2+era_gap+mem_bm25+mem_only"
+          fusion $A --stage3 $B --test ;;
+  submit) RUN="fusion_${3:-lgbm}+context+$2+era_gap+mem_bm25+mem_only"
           FIT=$(python3 src/assign.py --pool --run "$RUN" --temperature auto --test | awk '/test temperature/ {print $3}')
           T=$(python3 -c "print(round($FIT * 0.5, 3))")
           python3 src/assign.py --pool --run "$RUN" --test --temperature $T

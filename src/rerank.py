@@ -27,9 +27,11 @@ On the learned fusion (src/learned_fusion.py saves outputs/scores/fusion_logisti
 Every model run saves its dev (and test) scores to outputs/scores/<name>_<split>.npz.
 Scoring runs in parts of 1,000 queries saved to outputs/scores/parts/ as they finish; if the runtime drops,
 rerun with the saved checkpoint (--reranker checkpoints/rerank_<name>, same other flags) and finished parts are reused.
+Training saves every SAVE_STEPS steps: rerunning the same --train command resumes there, or only scores if it finished.
 """
 import argparse
 import random
+import shutil
 from pathlib import Path
 
 import numpy as np
@@ -37,6 +39,7 @@ import torch
 from datasets import Dataset
 from sentence_transformers.cross_encoder import CrossEncoder, CrossEncoderTrainer, CrossEncoderTrainingArguments
 from sentence_transformers.cross_encoder.losses import BinaryCrossEntropyLoss, LambdaLoss, RankNetLoss
+from transformers.trainer_utils import get_last_checkpoint
 
 from data import (OUT_DIR, ROOT, SEED, TOP_K, item_text, load_all, query_text, recall_at_k, set_seed, split_dev,
                   write_submission)
@@ -56,6 +59,7 @@ LOSSES = {"bce": BinaryCrossEntropyLoss, "ranknet": RankNetLoss, "lambda": Lambd
 WEIGHTS = [w / 10 for w in range(11)]
 SCORES_DIR = OUT_DIR / "scores"
 PART = 1000  # queries per saved scoring part: a dropped runtime loses at most one part
+SAVE_STEPS = 400  # training checkpoint (model + optimizer) every this many steps: a dropped runtime resumes there
 
 
 def load_candidates(split, queries, first_stage, depth, stage2=None):
@@ -211,7 +215,9 @@ def fine_tune(model, train, candidate_rows, item_index, item_texts, args, output
         warmup_ratio=0.1,
         fp16=torch.cuda.is_available(),
         gradient_checkpointing=True,  # 256 pairs of up to 512 tokens per step with gradients
-        save_strategy="no",
+        save_strategy="steps",
+        save_steps=SAVE_STEPS,
+        save_total_limit=1,
         logging_steps=50,
         report_to="none",
         seed=SEED,
@@ -226,9 +232,14 @@ def fine_tune(model, train, candidate_rows, item_index, item_texts, args, output
 
     dataset = Dataset.from_dict(rows)
     dataset.set_transform(to_text)
+    last = get_last_checkpoint(str(output_dir)) if output_dir.is_dir() else None  # same rows (seeded): safe to resume
+    if last:
+        print(f"resuming from {last}", flush=True)
     CrossEncoderTrainer(model=model, args=training_args, train_dataset=dataset,
-                        loss=LOSSES[args.loss](model)).train()
+                        loss=LOSSES[args.loss](model)).train(resume_from_checkpoint=last)
     model.save_pretrained(str(output_dir))
+    for step_checkpoint in output_dir.glob("checkpoint-*"):  # ~2 GB each with the optimizer; the model is saved
+        shutil.rmtree(step_checkpoint)
     print(f"saved {output_dir}", flush=True)
 
 
@@ -289,10 +300,15 @@ def main():
             name = (f"{args.reranker}_{args.query_form}_{args.loss}" + (f"_ep{args.epochs}" if args.epochs > 1 else "")
                     + stage_tag + ("_rev" if args.review_order == "reverse" else "")
                     + ("_smoke" if args.smoke else ""))  # epochs in the name: never overwrite the 1-epoch run
-            for stale in (SCORES_DIR / "parts").glob(f"{name}__*"):  # parts scored by the model this run replaces
-                stale.unlink()
-            fine_tune(model, train, candidates("train", train)[0], item_index, item_texts, args,
-                      ROOT / "checkpoints" / f"rerank_{name}")
+            output_dir = ROOT / "checkpoints" / f"rerank_{name}"
+            if (output_dir / "config.json").exists() and not any(output_dir.glob("checkpoint-*")):
+                # finished before a dropped runtime: score with it (delete the folder to train again)
+                print(f"{output_dir} is already trained: scoring only", flush=True)
+                model = CrossEncoder(str(output_dir), num_labels=1, max_length=args.max_len)
+            else:
+                for stale in (SCORES_DIR / "parts").glob(f"{name}__*"):  # parts scored by the model this run replaces
+                    stale.unlink()
+                fine_tune(model, train, candidates("train", train)[0], item_index, item_texts, args, output_dir)
 
 
         def score(split, queries, rows):
