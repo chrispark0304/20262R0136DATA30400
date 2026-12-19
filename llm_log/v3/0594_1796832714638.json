@@ -1,0 +1,34 @@
+{
+ "model": "gpt-4o-mini",
+ "messages": [
+  {
+   "role": "system",
+   "content": "You know the words shoppers use in reviews of home and kitchen products."
+  },
+  {
+   "role": "user",
+   "content": "For each product below, fill four slots with short phrases of 1-3 words, nouns or verbs only, no adjectives, and no word that appears in the product's text:\nnames: 3-5 other names people call this item (casual names, synonyms, broader or narrower types)\nuses: 3-5 things people do with it, or rooms and occasions they use it in\nwith: 2-4 other objects it is used with, holds, or fits\nproblems: 2-4 problems reviewers of this kind of item often report\nNever write praise or marketing words (stylish, durable, perfect, versatile, great, ideal, practical, easy, design, quality, gift, essential). Return JSON only: {\"<item_id>\": \"names: ...; ... | uses: ...; ... | with: ...; ... | problems: ...; ...\"} with one key per product.\n\nI49996: Ivenf St. Patrick's Day Decorations Window Clings Decor, Extra Large Shamrock Irish Gnome Top Hat Gold Coins Decal Stickers for Kids School Home Accessories Party Supplies Gifts, 6 Sheets 100 pcs | DOUBLE-SIDED PRINT. Same visual effects inside & outside of windows. Made with PVC material printed on BOTH sides. Great St. Patrick's Day decorations for kids! LARGE & PLENTY: 6 sheets 100 pcs pre-cut clings ready to apply. Large enough to cover huge space, DIY layouts on all windows! BRIGHT-COLOR | \nI49997: BanaSuper Kid's Table and 2 Chairs Set Plastic Activity Table for Toddlers Children Desk Ideal for Arts & Crafts Snack Time Homeschooling Homework Gift for Boy & Girl(Grey with 2 Chairs Set) | 🧒【Multi-purpose Design】 Multi-purpose Design to meet Your Different needs. The kids table & chair set can also be used as a sofa, activity table and a studying desk and more. Kids can eat, write and play on the table. It’s suitable for different scenes of daily life. 🧒【Sturdy & Stable Structure】 Thi | \nI49998: HIC Harold Import Co White Porcelain 2 Piece Lasagna Pan Set | White porcelain Includes one small and one large pan Perfectly sized for lasagna Great for casseroles and desserts Two helper handles for carrying | Prepare a delicious mini lasagna in the individual sized HIC rectangular baking pan or a family sized lasagna in the larger pan. Made from porcelain, each pan has a classic white color that will look great anywhere. They are perfectly sized for lasagna and each features two helper handles for carryi\nI49999: Farberware Professional Spiraletti Handheld Vegetable Sprializer, Julienne, Green | CUT UNIFORM AND CURLY NOODLES: The Farberware Professional Spiraletti Vegetable Julienne Blade Spiralizer is perfect for quickly creating visually stunning spiral cuts of fruits and vegetables by hand. EASY TO USE: Simply place the food into the Spiralizer, attach pusher to opening, and turn to feed | This Farberware Professional Spiraletti Handheld Vegetable Julienne Blade Spiralizer is perfect for quickly creating visually stunning spiral cuts of fruits and vegetables by hand. Simply place food into Spiralizer, attach pusher to opening, and turn to feed the food through the blade and out the ot"
+  }
+ ],
+ "response": "{\n  \"I49996\": \"names: window decals; clings; holiday decorations | uses: party decor; classroom activities; home decoration | with: windows; walls; surfaces | problems: difficult removal; fading colors; sticking issues\",\n  \"I49997\": \"names: kids furniture; play table; activity set | uses: arts and crafts; snack time; homeschooling | with: chairs; toys; art supplies | problems: stability issues; size limitations; difficult assembly\",\n  \"I49998\": \"names: baking dishes; casserole pans; serving trays | uses: baking; serving; meal prep | with: oven; utensils; food | problems: chipping; uneven heating; difficult cleaning\",\n  \"I49999\": \"names: vegetable cutter; spiral slicer; julienne tool | uses: food preparation; meal presentation; healthy cooking | with: vegetables; fruits; bowls | problems: difficult to clean; hand fatigue; inconsistent cuts\"\n}",
+ "finish_reason": "stop",
+ "usage": {
+  "completion_tokens": 196,
+  "prompt_tokens": 708,
+  "total_tokens": 904,
+  "completion_tokens_details": {
+   "accepted_prediction_tokens": 0,
+   "audio_tokens": 0,
+   "reasoning_tokens": 0,
+   "rejected_prediction_tokens": 0,
+   "text_tokens": null
+  },
+  "prompt_tokens_details": {
+   "audio_tokens": 0,
+   "cache_write_tokens": null,
+   "cached_tokens": 0,
+   "image_tokens": null,
+   "text_tokens": null
+  }
+ }
+}

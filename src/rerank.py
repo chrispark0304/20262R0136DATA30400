@@ -133,22 +133,23 @@ def lookup(idx, scores, rows):
     return np.where(found, np.take_along_axis(np.take_along_axis(scores, order, 1), pos, 1), np.nan)
 
 
-def saved_pool_scores(name, split, candidate_rows):
+def saved_pool_scores(name, split, candidate_rows, reuse=None):
     """METHODS 17: a "<split>_pool" run reuses this model's scores of the same (query, item) pairs from its "<split>"
-    run -> {method: (Q, D) scores, NaN where not saved}, or None"""
-    path = SCORES_DIR / f"{name}_{split.removesuffix('_pool')}.npz"
-    if not split.endswith("_pool") or not path.exists():
+    run, or from the run named by --reuse (same model, e.g. its top-50 run for a top-80 run)
+    -> {method: (Q, D) scores, NaN where not saved}, or None"""
+    path = SCORES_DIR / (f"{reuse}_{split}.npz" if reuse else f"{name}_{split.removesuffix('_pool')}.npz")
+    if not (reuse or split.endswith("_pool")) or not path.exists():
         return None
     saved = np.load(path)
     print(f"{name} {split}: reusing the scores in {path.name}", flush=True)
     return {m: lookup(saved["candidate_rows"], saved[m], candidate_rows) for m in saved.files if m != "candidate_rows"}
 
 
-def resumable_scores(name, split, queries, candidate_rows, score_part):
+def resumable_scores(name, split, queries, candidate_rows, score_part, reuse=None):
     """score_part(queries, rows, need) -> {method: scores} for the pairs where need is True, run on PART queries at a
     time; each finished part is saved to outputs/scores/parts/ and reused by a rerun of the same model (a --train run
     deletes that model's old parts). Pairs scored in a saved plain-pool run are taken from it (saved_pool_scores)."""
-    known = saved_pool_scores(name, split, candidate_rows)
+    known = saved_pool_scores(name, split, candidate_rows, reuse)
     parts = []
     for start in range(0, len(queries), PART):
         path, rows = SCORES_DIR / "parts" / f"{name}__{split}__{start}.npz", candidate_rows[start:start + PART]
@@ -268,6 +269,7 @@ def main():
     parser.add_argument("--rerank-on-w", type=float, default=0.5, help="that run's best dev cross-encoder weight")
     parser.add_argument("--review-order", choices=["given", "reverse"], default="given",
                         help="reverse: join the 5 reviews last-first (concat form; a second view for an ensemble, METHODS 28)")
+    parser.add_argument("--reuse", metavar="RUN", help="take already scored pairs from outputs/scores/RUN_<split>.npz")
     parser.add_argument("--smoke", action="store_true")
     args = parser.parse_args()
 
@@ -313,7 +315,7 @@ def main():
 
         def score(split, queries, rows):
             scores = resumable_scores(name, split, queries, rows, lambda part_queries, part_rows, need: rerank_scores(
-                model, part_queries, part_rows, item_texts, args.query_form, args.batch_size, need))
+                model, part_queries, part_rows, item_texts, args.query_form, args.batch_size, need), args.reuse)
             save_scores(SCORES_DIR / f"{name}_{split}.npz", rows, scores)
             return scores
 

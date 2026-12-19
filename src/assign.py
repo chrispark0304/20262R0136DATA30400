@@ -25,16 +25,18 @@ TEMPERATURES = (0.25, 0.5, 1.0, 2.0, 4.0)
 ITERATIONS = 50
 
 
-def assign(rows, scores, temperature, iterations=ITERATIONS, none=0.0, capacity=None):
+def assign(rows, scores, temperature, iterations=ITERATIONS, none=0.0, capacity=None, fill=None):
     """rows/scores (Q, D) -> P (Q, D): each query's mass sums to 1 (with `none` of it on "not here"), each item's total
-    over queries <= its capacity (1 unless given: an array over items), approximately"""
+    over queries <= its capacity (1 unless given: an array over items), approximately; items in `fill` (bool over items)
+    are also pushed up to their capacity, at most x3 per iteration"""
     p = np.exp((scores - scores.max(1, keepdims=True)) / temperature)
     p *= (1 - none) / p.sum(1, keepdims=True)
     slack = np.full((len(p), 1), none)
     cap = np.ones(rows.max() + 1) if capacity is None else capacity
     for _ in range(iterations):
         load = np.bincount(rows.ravel(), p.ravel(), minlength=len(cap))
-        p *= np.minimum(1, cap / np.maximum(load, 1e-12))[rows]
+        factor = cap / np.maximum(load, 1e-12)
+        p *= (np.minimum(1, factor) if fill is None else np.where(fill, np.minimum(factor, 3.0), np.minimum(1, factor)))[rows]
         total = p.sum(1, keepdims=True) + slack
         p, slack = p / total, slack / total
     return p
